@@ -1,5 +1,8 @@
 """A killable per-turn worker: the entire engine gets 120 seconds, no DB handles."""
 import multiprocessing
+import logging
+import os
+import traceback
 import threading
 import time
 from fastapi import HTTPException
@@ -23,7 +26,11 @@ def _run(pipe, state, content):
         saved_state['_pipeline_result'] = encode(updated.agent._last_pipeline_result)
         pipe.send({'state': saved_state, 'content': reply,
                    'metadata': {k: v for k, v in {'debug_trace': debug, 'data_sources': sources, 'reasoning_trace': trace}.items() if v is not None}})
-    except Exception:
+    except Exception as exc:
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        logging.getLogger(__name__).error(
+            'Diagnosis worker failed: type=%s location=%s:%s function=%s',
+            type(exc).__name__, os.path.basename(frame.filename), frame.lineno, frame.name)
         pipe.send({'error': 'engine_failed'})
     finally:
         pipe.close()
@@ -42,6 +49,7 @@ def run_turn(state, content, timeout=120):
         started = True
         send.close()
         if not receive.poll(max(0, deadline-time.monotonic())):
+            logging.getLogger(__name__).warning('Diagnosis worker timeout: limit=%ss', timeout)
             raise HTTPException(504, {'code': 'failed', 'message': f'{timeout}초 안에 상담을 완료하지 못했습니다. 다시 실행해주세요.'})
         result = receive.recv()
         if result.get('error'):
