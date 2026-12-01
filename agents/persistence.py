@@ -36,6 +36,7 @@ def dict_to_session(d: Dict[str, Any]) -> ConversationSession:
         turn_count=d.get("turn_count", 0),
         last_pipeline_summary=d.get("last_pipeline_summary"),
         has_recommendation=d.get("has_recommendation", False),
+        service_state=dict(d.get("service_state") or {}),
     )
 
 def save_session_to_file(user_id: str, session: ConversationSession):
