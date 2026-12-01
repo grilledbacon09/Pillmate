@@ -60,6 +60,7 @@ from agents.service_agents import (
     handle_drug_check,
     handle_emergency,
     handle_emergency_followup,
+    handle_graph,
     handle_pharmacy,
     handle_schedule,
 )
@@ -454,6 +455,8 @@ class ConversationalAgent:
             result = handle_emergency(text, route, ui)
         elif route.intent == ServiceIntent.PHARMACY:
             result = handle_pharmacy(text, route, st)
+        elif route.intent == ServiceIntent.GRAPH:
+            result = handle_graph(text, route, ui, self.drugs, lexicon, config=self.config)
         elif route.intent == ServiceIntent.SCHEDULE:
             result = handle_schedule(
                 text, route, st, list(ui.current_drug_names), lexicon,

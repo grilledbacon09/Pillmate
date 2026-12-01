@@ -19,6 +19,7 @@ class ServiceIntent(str, Enum):
     PHARMACY = "pharmacy_search"
     SCHEDULE = "medication_schedule"
     INTERACTION = "drug_interaction"
+    GRAPH = "interaction_graph"
     DRUG_CHECK = "drug_check"
     NONE = "symptom_consult"
 
@@ -171,6 +172,21 @@ def split_current_and_target(text: str, lexicon: List[str]) -> Tuple[List[str], 
 # 의도 분류
 # ---------------------------------------------------------------------------
 
+_GRAPH_RE = re.compile(
+    r"(상호\s*작용|병용\s*금기|병용|약물\s*관계|약\s*관계).{0,12}(그래프|네트워크|관계도|시각화|그림)"
+    r"|(그래프|네트워크|관계도).{0,12}(상호\s*작용|병용\s*금기|병용)"
+)
+_CURRENT_LOC_RE = re.compile(r"(현\s*위치|현재\s*위치|내\s*위치|지금\s*위치|여기|이\s*근처|가까운\s*약국|근처\s*약국|주변\s*약국)")
+
+
+def is_graph_request(text: str) -> bool:
+    return bool(_GRAPH_RE.search(text or ""))
+
+
+def wants_current_location(text: str) -> bool:
+    return bool(_CURRENT_LOC_RE.search(text or ""))
+
+
 _PHARMACY_RE = re.compile(r"약국")
 _PHARMACY_ACTION_RE = re.compile(r"(찾|검색|알려|어디|근처|주변|가까운|근방|위치|조회|추천)")
 _SCHEDULE_RE = re.compile(r"(스케줄|스케쥴|시간표|복용\s*시간|복약\s*시간|먹는\s*시간|복용\s*일정|알람|언제\s*먹)")
@@ -210,6 +226,9 @@ def route_message(
 
     if _PHARMACY_RE.search(text) and _PHARMACY_ACTION_RE.search(text):
         return RouteDecision(ServiceIntent.PHARMACY, "약국 + 위치/검색 표현 감지", emergency, mentions)
+
+    if _GRAPH_RE.search(text):
+        return RouteDecision(ServiceIntent.GRAPH, "상호작용/병용금기 + 그래프 표현 감지 → 그래프 페이지 이동", emergency, mentions)
 
     if _SCHEDULE_RE.search(text):
         return RouteDecision(ServiceIntent.SCHEDULE, "복용 스케줄/시간표 표현 감지", emergency, mentions)

@@ -539,13 +539,14 @@ def handle_pharmacy(text: str, route: RouteDecision, session_state: Dict[str, An
                    input_summary={"message": text[:200]}, decision={"location": location},
                    data_sources=["rule_based_extractor"])
     if not location:
-        trace.add_step(step_id="clarification_agent", agent="Clarification Agent", status="warning",
-                       summary="필수 정보(검색 기준 위치)만 질문", decision={"missing": ["location"]})
+        # 장소명이 없으면 서버에서 추측 검색하지 않고, 약국 조회 페이지가 브라우저 현재 위치로 검색하도록 넘김
         trace.add_step(step_id="pharmacy_search", agent="Pharmacy Search Tool (Kakao Local)", status="skipped",
-                       summary="위치 정보가 없어 검색을 실행하지 않음")
-        msg = "주변 약국을 찾으려면 기준 위치가 필요합니다. 동네 이름, 건물명, 역 이름이나 주소를 알려주세요. (예: 건국대학교 서울캠퍼스, 건대입구역)"
-        return ServiceResult(msg, trace.finalize(pipeline_status="partial").to_dict(),
-                             {"active_service": ServiceIntent.PHARMACY.value}, phase="clarifying")
+                       summary="장소명 없음 → 약국 조회 페이지에서 브라우저 현재 위치(GPS)로 검색",
+                       decision={"navigate": "pharmacy_page", "search_mode": "current_location", "auto_search": True})
+        msg = ("📍 약국 조회 페이지로 이동해 **현재 위치 기준**으로 주변 약국을 바로 검색합니다.\n\n"
+               "브라우저에서 위치 권한 요청이 뜨면 '허용'을 눌러 주세요. 권한을 거부하면 페이지에서 동네·역 이름으로 검색할 수 있습니다.")
+        return ServiceResult(msg, trace.finalize(pipeline_status="completed").to_dict(), {"active_service": None},
+                             data_sources={"navigation": {"target": "pharmacy_page", "search_mode": "current_location"}})
 
     try:
         anchor, items, radius = searcher(location)
@@ -578,7 +579,8 @@ def handle_pharmacy(text: str, route: RouteDecision, session_state: Dict[str, An
     for i, p in enumerate(items, 1):
         dist = f"{p['distance_m']}m" if p["distance_m"] < 1000 else f"{p['distance_m'] / 1000:.1f}km"
         lines.append(f"| {i} | [{p['name']}]({p['place_url']}) | {dist} | {p['address']} | {p['phone'] or '-'} |")
-    lines += ["", "영업시간은 약국마다 다르고 실시간으로 바뀔 수 있어, 방문 전 전화나 카카오맵 상세 페이지(약국명 링크)에서 확인해 주세요.",
+    lines += ["", "약국 조회 페이지에서 지도와 함께 현재 위치 기준 결과도 확인할 수 있습니다.",
+              "영업시간은 약국마다 다르고 실시간으로 바뀔 수 있어, 방문 전 전화나 카카오맵 상세 페이지(약국명 링크)에서 확인해 주세요.",
               "복용 중인 약 목록(또는 약봉투)을 가져가시면 약사님 상담이 더 정확해집니다."]
     trace.add_step(step_id="validator", agent="Validator", status="success",
                    summary="출력 약국 수 = API 결과 수 (임의 생성 없음)",
@@ -858,3 +860,40 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
                               "findings": findings}}
     state_patch = {"active_service": None, "last_drug_check": {"target": main, "current": current, "risk": risk}}
     return ServiceResult("\n".join(lines), trace.finalize(pipeline_status="completed").to_dict(), state_patch, data_sources=sources)
+
+
+# ===========================================================================
+# 5. 상호작용 그래프 페이지 이동
+# ===========================================================================
+
+def handle_graph(text: str, route: RouteDecision, user_input, drugs: List[Any], lexicon: List[str], config=None) -> ServiceResult:
+    names = [n for n, _ in find_drug_mentions(text, lexicon)]
+    for m in user_input.current_drug_names or []:
+        if m and m != "없음" and m not in names:
+            names.append(m)
+    nav = {"target": "interaction_graph_page", "drug_names": names[:10]}
+    head = "📊 **약물 상호작용(병용금기) 그래프 페이지로 이동합니다.**"
+    if len(names) >= 2:
+        result = handle_drug_check(text, route, user_input, drugs, lexicon, config=config, interaction_only=True)
+        msg = f"{head} 대상 약물: {', '.join(names[:10])}\n\n그래프에 표시될 관계를 요약하면 다음과 같습니다.\n\n{result.message}"
+        trace = result.reasoning_trace or {}
+        trace.setdefault("steps", []).append({
+            "step_id": "navigation", "agent": "UI Action (Graph Page)", "status": "success",
+            "summary": f"그래프 페이지 이동 요청 — 약물 {len(names)}개 전달",
+            "input_summary": {}, "decision": nav, "evidence": [], "data_sources": ["chat_actions"], "warnings": [],
+        })
+        sources = dict(result.data_sources or {})
+        sources["navigation"] = nav
+        return ServiceResult(msg, trace, {"active_service": None}, data_sources=sources)
+
+    trace = ReasoningTraceCollector()
+    _router_step(trace, route, text)
+    trace.add_step(step_id="navigation", agent="UI Action (Graph Page)", status="success",
+                   summary=f"그래프 페이지 이동 요청 — 약물 {len(names)}개 전달", decision=nav,
+                   data_sources=["chat_actions", "app.user_medications"])
+    if names:
+        msg = f"{head}\n\n{names[0]}을(를) 기준으로 그래프를 엽니다. 함께 확인할 약을 그래프 페이지에서 추가해 주세요."
+    else:
+        msg = f"{head}\n\n확인할 약 이름을 그래프 페이지에서 추가하면 병용금기·주의 관계를 볼 수 있습니다. (건강설정에 복용약을 등록해 두면 자동으로 들어갑니다.)"
+    return ServiceResult(msg, trace.finalize(pipeline_status="completed").to_dict(), {"active_service": None},
+                         data_sources={"navigation": nav})
