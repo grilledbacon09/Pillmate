@@ -150,7 +150,7 @@ def test_logout_during_work_and_oversize_rollback(setup):
     a, payload, _ = account()
     chat = new_chat(a)
     def oversize(state, content):
-        return {'state': state, 'content': '가'*8001, 'metadata': {}}
+        return {'state': state, 'content': '가'*16001, 'metadata': {}}
     mp.setattr('services.chats.run_turn', oversize)
     assert a.post('/api/diagnosis', json=send_body(chat)).status_code == 502
     assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 1

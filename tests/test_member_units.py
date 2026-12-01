@@ -41,12 +41,12 @@ class MemberUnitTests(unittest.TestCase):
         self.assertEqual(ProfileUpdate(**(base | dict(age=0))).age, 0)
 
     def test_unicode_and_metadata_whole_json_limits(self):
-        validate_output('😀'*8000, {})
+        validate_output('😀'*16000, {})
         with self.assertRaises(HTTPException):
-            validate_output('😀'*8001, {})
-        validate_output('ok', {'x': '가'*7992})  # 8 characters of JSON structure.
+            validate_output('😀'*16001, {})
+        validate_output('ok', {'x': '가'*15992})  # 8 characters of JSON structure.
         with self.assertRaises(HTTPException):
-            validate_output('ok', {'x': '가'*7993})
+            validate_output('ok', {'x': '가'*15993})
 
     def test_password_and_csrf(self):
         encoded = hasher.hash('long-test-password')

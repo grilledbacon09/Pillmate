@@ -34,7 +34,7 @@ def test_recommendation_survives_a_new_worker(monkeypatch):
     from repositories.chats import display_metadata, validate_output
     display = display_metadata(result['metadata'])
     validate_output(result['content'], display)
-    assert len(json.dumps(display, ensure_ascii=False, separators=(',', ':'))) <= 8000
+    assert len(json.dumps(display, ensure_ascii=False, separators=(',', ':'))) <= 16000
     followup = run_turn(result['state'], '왜 이 약인가요?', timeout=30)
     assert followup['state']['_pipeline_result'] is not None
     assert '아직 추천 결과가 없습니다' not in followup['content']
