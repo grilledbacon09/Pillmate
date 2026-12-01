@@ -116,3 +116,7 @@ class NavigationActionTests(unittest.TestCase):
         bundle, reply, _, src, trace = send_message(bundle, "와파린과 이부프로펜 병용금기 그래프 보여줘")
         self.assertIn("그래프 페이지로 이동", reply)
         self.assertEqual(src["navigation"]["drug_names"], ["와파린", "이부프로펜"])
+        from services.chat_actions import chat_action
+        action = chat_action("", {}, src)
+        self.assertTrue(action["auto_navigate"])
+        self.assertEqual(action["drug_names"], ["와파린", "이부프로펜"])

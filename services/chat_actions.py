@@ -11,10 +11,14 @@ _PLACE_RE = re.compile(r'([가-힣A-Za-z0-9]+(?:역|동|읍|면|구|시|대학�
 def chat_action(text, state, sources=None):
     sources = sources or {}
     check = sources.get('drug_check') or {}
-    graph = (sources.get('navigation') or {}).get('target') == 'interaction_graph_page'
+    navigation = sources.get('navigation') or {}
+    graph = navigation.get('target') == 'interaction_graph_page'
     if check or graph:
         return {'kind': 'interactions', 'view': 'graph',
-                'auto_navigate': bool(check.get('interaction_only')),
+                'auto_navigate': graph or bool(check.get('interaction_only')),
+                'drug_names': navigation.get('drug_names', []) if graph else [
+                    name for name in [*(check.get('current') or []), check.get('target')] if name
+                ],
                 'cited_products': check.get('cited_products', [])}
     text = text or ''
     if '약국' in text:
