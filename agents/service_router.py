@@ -175,6 +175,8 @@ def split_current_and_target(text: str, lexicon: List[str]) -> Tuple[List[str], 
 _GRAPH_RE = re.compile(
     r"(상호\s*작용|병용\s*금기|병용|약물\s*관계|약\s*관계).{0,12}(그래프|네트워크|관계도|시각화|그림)"
     r"|(그래프|네트워크|관계도).{0,12}(상호\s*작용|병용\s*금기|병용)"
+    r"|(?:상호\s*작용|병용\s*금기|약물\s*관계)(?:을|를|이|가)?\s*(?:좀\s*)?"
+    r"(?:조회|검색|확인해|확인하|찾아|보여|열어)"
 )
 _CURRENT_LOC_RE = re.compile(r"(현\s*위치|현재\s*위치|내\s*위치|지금\s*위치|여기|이\s*근처|가까운\s*약국|근처\s*약국|주변\s*약국)")
 
@@ -227,7 +229,7 @@ def route_message(
     if _PHARMACY_RE.search(text) and _PHARMACY_ACTION_RE.search(text):
         return RouteDecision(ServiceIntent.PHARMACY, "약국 + 위치/검색 표현 감지", emergency, mentions)
 
-    if _GRAPH_RE.search(text):
+    if is_graph_request(text):
         return RouteDecision(ServiceIntent.GRAPH, "상호작용/병용금기 + 그래프 표현 감지 → 그래프 페이지 이동", emergency, mentions)
 
     if _SCHEDULE_RE.search(text):

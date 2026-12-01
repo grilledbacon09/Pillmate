@@ -97,6 +97,8 @@ class NavigationActionTests(unittest.TestCase):
         self.assertIn("이부프로펜", a["drug_names"])
         self.assertIn("와파린", a["drug_names"])
         self.assertTrue(chat_action("병용금기 그래프 보여줘", {})["auto_navigate"])
+        for text in ("약물 상호작용 조회", "두 약의 상호작용을 검색해줘", "병용금기를 확인해주세요"):
+            self.assertEqual(chat_action(text, {})["view"], "graph")
         self.assertNotIn("auto_navigate", chat_action("타이레놀이랑 같이 먹어도 돼?", {}))
 
     def test_pharmacy_action_auto_searches_current_location(self):
