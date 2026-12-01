@@ -839,7 +839,8 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
             t = e['text'] if len(e['text']) <= 120 else e['text'][:119] + "…"
             lines.append(f"- {e['label']}: {t}")
     lines.append("")
-    src = [f"{p.name_ko} (품목기준코드 {p.drug_id}, 식약처 의약품 허가정보)" for p in products[:2]]
+    cited_products = products[:2]
+    src = [f"{p.name_ko} (품목기준코드 {p.drug_id}, 식약처 의약품 허가정보)" for p in cited_products]
     if gstatus == "success":
         src.append("Neo4j 약물 상호작용 그래프 (DUR)")
     if findings and any(f["type"] == "curated_rule" for f in findings):
@@ -855,7 +856,9 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
     trace.add_step(step_id="validator", agent="Validator", status="success" if cited or not products else "warning",
                    summary="응답에 검색 근거 출처(품목기준코드) 포함 여부 검증",
                    decision={"sources_cited": cited, "risk_level": risk})
-    sources = {"drug_check": {"target": main, "current": current, "risk_level": risk,
+    sources = {"drug_check": {"interaction_only": interaction_only,
+                              "cited_products": [{"item_seq": p.drug_id, "name": p.name_ko} for p in cited_products],
+                              "target": main, "current": current, "risk_level": risk,
                               "products": [{"item_seq": p.drug_id, "name": p.name_ko} for p in products],
                               "findings": findings}}
     state_patch = {"active_service": None, "last_drug_check": {"target": main, "current": current, "risk": risk}}
@@ -891,9 +894,6 @@ def handle_graph(text: str, route: RouteDecision, user_input, drugs: List[Any], 
     trace.add_step(step_id="navigation", agent="UI Action (Graph Page)", status="success",
                    summary=f"그래프 페이지 이동 요청 — 약물 {len(names)}개 전달", decision=nav,
                    data_sources=["chat_actions", "app.user_medications"])
-    if names:
-        msg = f"{head}\n\n{names[0]}을(를) 기준으로 그래프를 엽니다. 함께 확인할 약을 그래프 페이지에서 추가해 주세요."
-    else:
-        msg = f"{head}\n\n확인할 약 이름을 그래프 페이지에서 추가하면 병용금기·주의 관계를 볼 수 있습니다. (건강설정에 복용약을 등록해 두면 자동으로 들어갑니다.)"
+    msg = "상호작용을 확인할 약 이름을 알려주세요. 아래 버튼으로 조회 페이지를 열어 약품을 직접 선택할 수도 있습니다."
     return ServiceResult(msg, trace.finalize(pipeline_status="completed").to_dict(), {"active_service": None},
                          data_sources={"navigation": nav})

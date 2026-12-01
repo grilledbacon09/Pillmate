@@ -65,7 +65,7 @@ def send(member, chat_id, content, client_id, confirm_profile=False):
         return claimed['result']
     try:
         output = run_turn(state, content)
-        action = chat_action(content, state)
+        action = chat_action(content, state, output["metadata"].get("data_sources"))
         if action:
             output['metadata']['action'] = action
         output['metadata'] = repo.display_metadata(output['metadata'])

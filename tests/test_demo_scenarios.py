@@ -87,19 +87,16 @@ if __name__ == "__main__":
 
 
 class NavigationActionTests(unittest.TestCase):
-    def test_graph_request_navigates_with_drugs(self):
+    def test_interaction_navigation_uses_answer_and_citations(self):
         from services.chat_actions import chat_action
-        state = {"turns": [], "user_input": {"current_drug_names": ["와파린"]}}
-        a = chat_action("이부프로펜 상호작용 그래프 보여줘", state)
-        self.assertEqual(a["kind"], "interactions")
-        self.assertTrue(a["auto_navigate"])
-        self.assertEqual(a["view"], "graph")
-        self.assertIn("이부프로펜", a["drug_names"])
-        self.assertIn("와파린", a["drug_names"])
-        self.assertTrue(chat_action("병용금기 그래프 보여줘", {})["auto_navigate"])
-        for text in ("약물 상호작용 조회", "두 약의 상호작용을 검색해줘", "병용금기를 확인해주세요"):
-            self.assertEqual(chat_action(text, {})["view"], "graph")
-        self.assertNotIn("auto_navigate", chat_action("타이레놀이랑 같이 먹어도 돼?", {}))
+        cited = [{"item_seq": "123456789", "name": "출처 약품"}]
+        sources = {"drug_check": {"interaction_only": True, "cited_products": cited}}
+        action = chat_action("네", {}, sources)
+        self.assertTrue(action["auto_navigate"])
+        self.assertEqual(action["cited_products"], cited)
+        self.assertIsNone(chat_action("상호작용 조회", {}))
+        sources["drug_check"]["interaction_only"] = False
+        self.assertFalse(chat_action("상호작용 조회", {}, sources)["auto_navigate"])
 
     def test_pharmacy_action_auto_searches_current_location(self):
         from services.chat_actions import chat_action

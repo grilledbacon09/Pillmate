@@ -16,12 +16,9 @@
 { "kind": "pharmacies", "query": "강남역", "auto_navigate": true, "auto_search": true,
   "search_mode": "query", "fallback_query": "강남역" }
 
-// "상호작용 그래프 보여줘", "와파린과 이부프로펜 병용금기 그래프 보여줘"
+// AI가 약물 상호작용 확인 답변을 생성한 경우
 { "kind": "interactions", "auto_navigate": true, "view": "graph",
-  "drug_names": ["와파린", "이부프로펜"] }   // 대화 속 약 + 건강설정 복용약, 최대 10개 (빈 배열 가능)
-
-// "타이레놀이랑 같이 먹어도 돼?" → 그래프 요청 아님: 기존처럼 버튼만
-{ "kind": "interactions" }
+  "cited_products": [{ "item_seq": "123456789", "name": "예시 제품" }] }
 ```
 
 ## 2. 채팅 화면: 새 답변을 받으면 자동 이동
@@ -37,14 +34,14 @@ const navigate = useNavigate();
 async function onSend(content) {
   const res = await sendMessage(chatId, content);       // 기존 함수
   appendMessage(res);                                   // 기존 로직
-  const action = res?.metadata?.action;
+  const action = res?.metadata?.action ?? res?.action;
   if (action?.auto_navigate) {
     // 답변을 읽을 시간 1초 후 이동 (원하면 0으로)
-    setTimeout(() => handleChatAction(action), 1000);
+    setTimeout(() => handleChatAction(action, res.content), 1000);
   }
 }
 
-function handleChatAction(action) {
+function handleChatAction(action, answer) {
   if (action.kind === "pharmacies") {
     navigate("/pharmacies", {                           // ← 실제 약국 페이지 경로로 변경
       state: {
@@ -54,9 +51,7 @@ function handleChatAction(action) {
       },
     });
   } else if (action.kind === "interactions" && action.view === "graph") {
-    navigate("/interaction-graph", {                    // ← 실제 그래프 페이지 경로로 변경
-      state: { drugNames: action.drug_names || [], autoRun: true },
-    });
+    navigate("/interactions", { state: citedSelection(action, answer) });
   }
 }
 ```
@@ -110,26 +105,11 @@ async function searchByQuery(q) {
 
 ## 4. 상호작용 그래프 페이지: 약 목록 미리 채우고 바로 조회
 
-```jsx
-// 예: InteractionGraphPage.jsx
-const { state } = useLocation();
-
-useEffect(() => {
-  if (!state?.autoRun) return;
-  const names = state.drugNames || [];
-  setSelectedDrugNames(names);          // 입력칸/칩에 미리 표시
-  if (names.length) {
-    // POST /api/drug-interaction-graph  body: { drug_names: [...] }  (drug_ids와 섞어도 됨, 최대 MAX_DRUGS개)
-    loadGraph({ drug_names: names, include_ingredient_nodes: true });
-  }
-}, [state]);
-```
-
-`drug_names`가 비어 있으면 빈 그래프 페이지만 열고, 사용자가 약을 추가하게 두면 됩니다. 채팅 답변에도 그렇게 안내가 나갑니다.
+자동 이동과 수동 버튼은 같은 출처 목록을 전달합니다. 조회 API의 `drug_ids`에는 답변 출처에 표시한 품목기준코드를 담습니다. 출처 코드가 없으면 빈 화면에서 사용자가 약품을 선택합니다.
 
 ## 5. 확인 방법
 
 1. 채팅에 `주변 약국 찾아줘` 입력 → 약국 페이지로 이동 → 위치 권한 허용 → 목록이 자동으로 표시
 2. `현 위치(건국대학교 서울캠퍼스) 주변 약국 찾아주세요` 입력 → 위치 권한을 거부해도 건국대 기준으로 검색
-3. `와파린과 이부프로펜 병용금기 그래프 보여줘` 입력 → 그래프 페이지에 두 약이 채워진 상태로 그래프 표시
+3. `와파린과 이부프로펜 병용금기 그래프 보여줘` 입력 → 그래프 페이지에 출처에 표시된 품목코드로 그래프 표시
 4. 채팅 기록을 새로고침했을 때 자동 이동이 다시 일어나지 않는지 확인
