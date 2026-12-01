@@ -84,3 +84,36 @@ class DemoScenarioTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NavigationActionTests(unittest.TestCase):
+    def test_graph_request_navigates_with_drugs(self):
+        from services.chat_actions import chat_action
+        state = {"turns": [], "user_input": {"current_drug_names": ["와파린"]}}
+        a = chat_action("이부프로펜 상호작용 그래프 보여줘", state)
+        self.assertEqual(a["kind"], "interactions")
+        self.assertTrue(a["auto_navigate"])
+        self.assertEqual(a["view"], "graph")
+        self.assertIn("이부프로펜", a["drug_names"])
+        self.assertIn("와파린", a["drug_names"])
+        self.assertTrue(chat_action("병용금기 그래프 보여줘", {})["auto_navigate"])
+        self.assertNotIn("auto_navigate", chat_action("타이레놀이랑 같이 먹어도 돼?", {}))
+
+    def test_pharmacy_action_auto_searches_current_location(self):
+        from services.chat_actions import chat_action
+        a = chat_action("주변 약국 찾아줘", {"turns": []})
+        self.assertEqual((a["kind"], a["search_mode"], a["auto_search"], a["auto_navigate"]),
+                         ("pharmacies", "current_location", True, True))
+        b = chat_action("현 위치(건국대학교 서울캠퍼스) 주변 약국을 찾아주세요.", {"turns": []})
+        self.assertEqual((b["search_mode"], b["fallback_query"]), ("current_location", "건국대학교 서울캠퍼스"))
+        c = chat_action("강남역에 있는 약국 찾아줘", {"turns": []})
+        self.assertEqual((c["search_mode"], c["query"]), ("query", "강남역"))
+
+    def test_chat_replies_for_navigation(self):
+        bundle, _ = create_chat(replace(load_config(), show_reasoning=False))
+        bundle, reply, _, src, trace = send_message(bundle, "주변 약국 찾아줘")
+        self.assertIn("현재 위치 기준", reply)
+        self.assertNotIn("알려주세요", reply.split("권한을 거부하면")[0])
+        bundle, reply, _, src, trace = send_message(bundle, "와파린과 이부프로펜 병용금기 그래프 보여줘")
+        self.assertIn("그래프 페이지로 이동", reply)
+        self.assertEqual(src["navigation"]["drug_names"], ["와파린", "이부프로펜"])
