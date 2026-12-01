@@ -119,4 +119,5 @@ class NavigationActionTests(unittest.TestCase):
         from services.chat_actions import chat_action
         action = chat_action("", {}, src)
         self.assertTrue(action["auto_navigate"])
-        self.assertEqual(action["drug_names"], ["와파린", "이부프로펜"])
+        self.assertNotIn("drug_names", action)
+        self.assertEqual(action["cited_products"], src["drug_check"]["cited_products"])

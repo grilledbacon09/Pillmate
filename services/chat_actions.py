@@ -16,9 +16,6 @@ def chat_action(text, state, sources=None):
     if check or graph:
         return {'kind': 'interactions', 'view': 'graph',
                 'auto_navigate': graph or bool(check.get('interaction_only')),
-                'drug_names': navigation.get('drug_names', []) if graph else [
-                    name for name in [*(check.get('current') or []), check.get('target')] if name
-                ],
                 'cited_products': check.get('cited_products', [])}
     text = text or ''
     if '약국' in text:
