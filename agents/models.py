@@ -108,6 +108,8 @@ class ConversationSession:
     turn_count: int = 0
     last_pipeline_summary: Optional[str] = None
     has_recommendation: bool = False # 💡 추가: 추천이 발생했는지 여부 저장
+    # 기능별 상태: active_service, emergency, schedule, clarify_count 등 (JSON 직렬화 가능 값만)
+    service_state: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

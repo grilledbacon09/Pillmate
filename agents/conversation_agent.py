@@ -54,7 +54,19 @@ from agents.slot_extractor import (
     replace_primary_symptoms,
 )
 from agents.symptom_utils import dedupe_symptoms_for_chat
+from agents.service_router import ServiceIntent, build_drug_lexicon, extract_age, route_message
+from agents.service_agents import (
+    curated_interactions,
+    handle_drug_check,
+    handle_emergency,
+    handle_emergency_followup,
+    handle_pharmacy,
+    handle_schedule,
+)
 import os
+
+# 같은 슬롯 질문이 이 횟수 이상 반복되면 확보된 정보로 진행 (무한 질문 루프 방지)
+MAX_CLARIFY_TURNS = 3
 
 
 def _use_llm_orchestrator() -> bool:
@@ -158,12 +170,7 @@ class ConversationalAgent:
                 trace = format_agent_trace(self._last_pipeline_result.trace_steps)
             if sources is None and self._last_pipeline_result.data_provenance is not None:
                 sources = provenance_to_dict(self._last_pipeline_result.data_provenance)
-            if (
-                rtrace is None
-                and self.config.enable_reasoning_trace
-                and self._last_pipeline_result.reasoning_trace
-            ):
-                rtrace = self._last_pipeline_result.reasoning_trace
+            # 이전 파이프라인의 Trace를 이번 턴의 실행 기록처럼 재사용하지 않음 (미실행 단계 노출 방지)
         self.trace_sink.end()
         return ConversationResponse(
             message=message,
@@ -316,6 +323,9 @@ class ConversationalAgent:
         if is_ready_for_recommendation(session):
             return self._run_recommendation(session)
 
+        if self._clarify_limit_reached(session):
+            return self._run_recommendation(session, user_text=text)
+
         msg = plan.reply
         if not msg:
             next_slot = get_next_slot(session)
@@ -348,6 +358,7 @@ class ConversationalAgent:
         user_text: str = "",
     ) -> ConversationResponse:
         session.phase = ConversationPhase.RECOMMENDING
+        session.service_state["clarify_count"] = 0
         context = user_text or self._latest_user_text(session)
         if self.config.show_reasoning:
             self.trace_sink.begin()
@@ -418,6 +429,77 @@ class ConversationalAgent:
             "\"부작용이 뭐예요?\"처럼 질문해 주세요."
         )
 
+    # ------------------------------------------------------------------
+    # 기능 분기 (응급 / 약국 / 스케줄 / 상호작용 / 특정 약 복용 확인)
+    # ------------------------------------------------------------------
+    def _route_service(self, session: ConversationSession, text: str) -> Optional[ConversationResponse]:
+        if text.lower() in {"quit", "exit", "종료", "끝", "bye", "나가기"} or any(
+            k in text for k in ("처음부터", "다시 시작", "리셋", "reset")
+        ):
+            return None
+        st = session.service_state
+        lexicon = build_drug_lexicon(self.drugs)
+        route = route_message(text, lexicon=lexicon, active_service=st.get("active_service"))
+        ui = session.user_input
+
+        in_emergency = session.phase == ConversationPhase.EMERGENCY
+        if in_emergency and route.intent not in {
+            ServiceIntent.EMERGENCY, ServiceIntent.PHARMACY, ServiceIntent.SCHEDULE,
+        }:
+            emergency_state = st.get("emergency") or {
+                "signals": list(ui.symptoms) or ["앞서 말씀하신 위험 증상"], "level": "urgent", "followups": 0,
+            }
+            result = handle_emergency_followup(text, emergency_state, route)
+        elif route.intent == ServiceIntent.EMERGENCY:
+            result = handle_emergency(text, route, ui)
+        elif route.intent == ServiceIntent.PHARMACY:
+            result = handle_pharmacy(text, route, st)
+        elif route.intent == ServiceIntent.SCHEDULE:
+            result = handle_schedule(
+                text, route, st, list(ui.current_drug_names), lexicon,
+                interaction_checker=curated_interactions,
+            )
+        elif route.intent in {ServiceIntent.INTERACTION, ServiceIntent.DRUG_CHECK}:
+            age = extract_age(text)
+            if age and not ui.age:
+                ui.age = age
+            result = handle_drug_check(
+                text, route, ui, self.drugs, lexicon, config=self.config,
+                interaction_only=route.intent == ServiceIntent.INTERACTION,
+            )
+            current = (result.data_sources or {}).get("drug_check", {}).get("current") or []
+            for name in current:
+                if name not in ui.current_drug_names:
+                    ui.current_drug_names.append(name)
+            if current:
+                session.confirmed_slots.add("current_meds")
+        else:
+            if st.get("active_service"):
+                st["active_service"] = None
+            return None
+
+        st.update(result.state)
+        session.phase = ConversationPhase(result.phase)
+        session.pending_slot = None
+        if self.config.show_reasoning and result.reasoning_trace:
+            self.trace_sink.begin()
+            for step in result.reasoning_trace.get("steps", []):
+                self.trace_sink.step(f"[{step['agent']}] ({step['status']}) {step['summary']}")
+        self.trace_sink.end()
+        session.turns.append(ConversationTurn(role="assistant", content=result.message))
+        return ConversationResponse(
+            message=result.message,
+            session=session,
+            phase=session.phase,
+            data_sources=result.data_sources,
+            reasoning_trace=result.reasoning_trace if self.config.enable_reasoning_trace else None,
+        )
+
+    def _clarify_limit_reached(self, session: ConversationSession) -> bool:
+        st = session.service_state
+        st["clarify_count"] = int(st.get("clarify_count", 0)) + 1
+        return bool(session.user_input.symptoms) and st["clarify_count"] >= MAX_CLARIFY_TURNS
+
     def process_message(
         self,
         session: ConversationSession,
@@ -432,6 +514,10 @@ class ConversationalAgent:
             message = "메시지를 입력해 주세요."
             session.turns.append(ConversationTurn(role="assistant", content=message))
             return ConversationResponse(message=message, session=session, phase=session.phase)
+
+        routed = self._route_service(session, text)
+        if routed is not None:
+            return routed
 
         if _use_llm_orchestrator():
             llm_response = self._process_message_llm(session, text)
@@ -573,6 +659,8 @@ class ConversationalAgent:
                 return self._respond(session, message)
 
         next_slot = get_next_slot(session)
+        if next_slot and self._clarify_limit_reached(session):
+            return self._run_recommendation(session, user_text=text)
         if next_slot:
             ack_parts: List[str] = []
             if newly_confirmed:

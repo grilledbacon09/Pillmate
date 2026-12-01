@@ -111,6 +111,9 @@ def orchestrate_turn_llm(
 6. 응급 징후(벼락 두통, 의식저하 등) → is_emergency=true
 7. reply는 ChatGPT처럼 따뜻하고 구체적으로. 같은 질문 기계적으로 반복하지 말 것
 8. slots_answered: 이번 발화로 채워진 슬롯만
+9. [현재 세션]의 '확인된 슬롯'과 이미 값이 있는 항목(건강설정 프로필 포함)은 절대 다시 묻지 말 것
+10. 기저질환은 선택 정보: 사용자가 말하면 conditions에 넣되, 따로 질문하지 말 것
+11. 증상·복용약·알레르기가 확인되었으면 추가 질문 없이 run_recommendation=true
 """
 
     try:

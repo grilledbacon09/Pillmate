@@ -40,14 +40,19 @@ def get_next_slot(session: ConversationSession) -> Optional[str]:
         return "current_meds"
     if not ui.allergies and "allergies" not in session.confirmed_slots:
         return "allergies"
-    if not ui.conditions and "conditions" not in session.confirmed_slots:
+    # 기저질환은 선택 정보: 사용자가 말하면 반영하되, 매번 일률적으로 묻지 않음
+    if (
+        getattr(session, "service_state", {}).get("ask_conditions")
+        and not ui.conditions
+        and "conditions" not in session.confirmed_slots
+    ):
         return "conditions"
     return None
 
 
 def is_ready_for_recommendation(session: ConversationSession) -> bool:
     ui = session.user_input
-    required = ("symptoms", "current_meds", "allergies", "conditions")
+    required = ("symptoms", "current_meds", "allergies")  # conditions는 선택 정보
     if not ui.symptoms:
         return False
     return all(slot in session.confirmed_slots for slot in required)
@@ -76,11 +81,12 @@ def format_slot_ack(session: ConversationSession, slot: str) -> str:
     if slot == "symptoms" and ui.symptoms:
         return f"아, {', '.join(ui.symptoms)} 증상이시군요. 말씀해 주셔서 감사해요."
     if slot == "current_meds":
-        if ui.current_drug_names or ui.current_drug_ids:
-            meds = ", ".join(ui.current_drug_names + ui.current_drug_ids)
-            return f"네, {meds} 복용 중이시군요. 참고할게요."
-        if ui.current_drug_ids == ["없음"] or ui.current_drug_names == ["없음"]:
+        meds_all = [m for m in ui.current_drug_names + ui.current_drug_ids if m]
+        if meds_all and set(meds_all) <= {"없음"}:
             return "네, 현재 복용 중인 약은 없으시군요."
+        meds = [m for m in ui.current_drug_names if m and m != "없음"] or [m for m in ui.current_drug_ids if m != "없음"]
+        if meds:
+            return f"네, {', '.join(dict.fromkeys(meds))} 복용 중이시군요. 참고할게요."
         return ""
     if slot == "allergies":
         if ui.allergies and ui.allergies != ["없음"]:
