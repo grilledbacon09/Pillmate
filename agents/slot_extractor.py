@@ -257,7 +257,8 @@ def merge_user_input(base: UserInput, patch: UserInput) -> UserInput:
         current_drug_names=_unique(base.current_drug_names + patch.current_drug_names),
         allergies=_unique(base.allergies + patch.allergies),
         conditions=_unique(base.conditions + patch.conditions),
-        age=patch.age or base.age,
+        age=patch.age if patch.age is not None else base.age,
+        gender=base.gender,
     )
 
 
@@ -278,6 +279,7 @@ def replace_primary_symptoms(
         allergies=list(base.allergies),
         conditions=list(base.conditions),
         age=base.age,
+        gender=base.gender,
     )
 
 

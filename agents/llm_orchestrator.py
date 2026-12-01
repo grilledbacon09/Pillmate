@@ -46,13 +46,18 @@ def _recent_dialogue(session: ConversationSession, limit: int = 8) -> str:
 
 def build_session_context(session: ConversationSession) -> str:
     ui = session.user_input
+    meds = ', '.join(ui.current_drug_names + ui.current_drug_ids) or ('없음' if 'current_meds' in session.confirmed_slots else '미입력')
+    allergies = ', '.join(ui.allergies) or ('없음' if 'allergies' in session.confirmed_slots else '미입력')
+    gender = {'male': '남성', 'female': '여성', 'other': '기타'}.get(ui.gender, '미입력')
     return (
         f"대화 단계: {session.phase.value}\n"
         f"대기 중인 슬롯: {session.pending_slot or '없음'}\n"
         f"확인된 슬롯: {', '.join(sorted(session.confirmed_slots)) or '없음'}\n"
         f"증상: {', '.join(ui.symptoms) or '미입력'}\n"
-        f"복용 중 약: {', '.join(ui.current_drug_names + ui.current_drug_ids) or '미입력'}\n"
-        f"알레르기: {', '.join(ui.allergies) or '미입력'}\n"
+        f"나이: {str(ui.age) + '세' if ui.age is not None else '미입력'}\n"
+        f"성별: {gender}\n"
+        f"복용 중 약: {meds}\n"
+        f"알레르기: {allergies}\n"
         f"기저/특이 상태: {', '.join(ui.conditions) or '미입력'}\n"
         f"\n[최근 대화]\n{_recent_dialogue(session)}"
     )
@@ -76,6 +81,8 @@ def orchestrate_turn_llm(
 
 [현재 세션]
 {build_session_context(session)}
+
+이미 입력된 건강정보와 확인된 '없음' 응답은 다시 묻지 마세요. 사용자가 변경을 언급하면 확인하세요.
 
 [사용자 이번 발화]
 {user_message}

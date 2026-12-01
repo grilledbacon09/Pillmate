@@ -115,15 +115,15 @@ def test_chat_atomic_replay_reconnect_and_payload_conflict(setup):
         row = cursor.fetchone()
         assert row['revision'] == 1 and row['session_state']['has_recommendation']
         assert 'turns' not in row['session_state']
-    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 3
+    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 2
     assert a.get('/api/chats').json()['items'][0]['id'] == chat
     from database.app_connection import close_pool
     close_pool()
-    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 3
+    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 2
     from main import app
     with TestClient(app, headers={'Origin': 'http://testserver'}) as another:
         assert another.post('/api/auth/login', json={'email': payload['email'], 'password': payload['password']}).status_code == 200
-        assert len(another.get(f'/api/chats/{chat}/messages').json()['items']) == 3
+        assert len(another.get(f'/api/chats/{chat}/messages').json()['items']) == 2
     assert a.delete(f'/api/diagnosis/{chat}').status_code == 204
     assert a.delete(f'/api/diagnosis/{chat}').status_code == 404
 
@@ -139,7 +139,7 @@ def test_expired_lease_and_late_worker_cannot_save(setup):
         return fake_turn(state, content)
     mp.setattr('services.chats.run_turn', late)
     assert a.post('/api/diagnosis', json=body).status_code == 409
-    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 1
+    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 0
     assert a.post('/api/diagnosis', json=body).json()['detail']['code'] == 'failed'
     mp.setattr('services.chats.run_turn', fake_turn)
     assert a.post('/api/diagnosis', json=send_body(chat)).status_code == 200
@@ -153,7 +153,7 @@ def test_logout_during_work_and_oversize_rollback(setup):
         return {'state': state, 'content': '가'*16001, 'metadata': {}}
     mp.setattr('services.chats.run_turn', oversize)
     assert a.post('/api/diagnosis', json=send_body(chat)).status_code == 502
-    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 1
+    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 0
     def logout(state, content):
         assert a.post('/api/auth/logout').status_code == 204
         return fake_turn(state, content)
@@ -161,7 +161,7 @@ def test_logout_during_work_and_oversize_rollback(setup):
     assert a.post('/api/diagnosis', json=send_body(chat)).status_code == 401
     with tx() as cursor:
         cursor.execute('SELECT count(*) AS n FROM app.chat_messages WHERE chat_id=%s', (chat,))
-        assert cursor.fetchone()['n'] == 1
+        assert cursor.fetchone()['n'] == 0
 
 
 def test_idle_expiry_never_refreshes_and_origin(setup):
@@ -216,7 +216,7 @@ def test_same_chat_concurrency_and_expired_lease_reclaim(setup):
         finally:
             release.set()
         assert first.result().status_code == 409
-    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 3
+    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 2
 
 
 def test_partial_save_failure_rolls_back_messages_and_state(setup):
@@ -236,11 +236,11 @@ def test_partial_save_failure_rolls_back_messages_and_state(setup):
     assert a.post('/api/diagnosis', json=body).status_code == 503
     with tx() as cursor:
         cursor.execute('SELECT revision,next_sequence FROM app.chats WHERE id=%s', (chat,))
-        assert dict(cursor.fetchone()) == {'revision': 0, 'next_sequence': 2}
+        assert dict(cursor.fetchone()) == {'revision': 0, 'next_sequence': 1}
         cursor.execute('SELECT status,finished_at FROM app.chat_requests WHERE chat_id=%s', (chat,))
         row = cursor.fetchone()
         assert row['status'] == 'failed' and row['finished_at'] is not None
-    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 1
+    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 0
 
 
 def test_signup_race_one_winner_and_login_rate_limit(setup):
@@ -300,5 +300,5 @@ def test_real_engine_recommendation_followup_and_reset_restore(setup):
         cursor.execute('SELECT session_state FROM app.chats WHERE id=%s', (chat,))
         state = cursor.fetchone()['session_state']
         assert state['_pipeline_result'] is None
-        assert state['_context_start_sequence'] == 9
-    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 11
+        assert state['_context_start_sequence'] == 8
+    assert len(a.get(f'/api/chats/{chat}/messages').json()['items']) == 10

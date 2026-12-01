@@ -46,6 +46,7 @@ class UserInput:
     allergies: List[str] = field(default_factory=list)
     conditions: List[str] = field(default_factory=list)
     age: Optional[int] = None
+    gender: str = "unspecified"
 
 
 @dataclass

@@ -2,6 +2,7 @@
 import multiprocessing
 import logging
 import os
+import sys
 import traceback
 import threading
 import time
@@ -10,7 +11,18 @@ from fastapi import HTTPException
 _capacity = threading.BoundedSemaphore(2)
 
 
+def _report_slow_turn(thread_id):
+    frame = sys._current_frames().get(thread_id)
+    if frame is not None:
+        stack = traceback.extract_stack(frame)
+        logging.getLogger(__name__).warning('Diagnosis worker slow: %s', ' > '.join(
+            f'{os.path.basename(item.filename)}:{item.lineno}:{item.name}' for item in stack[-24:]))
+
+
 def _run(pipe, state, content):
+    watchdog = threading.Timer(90, _report_slow_turn, args=(threading.get_ident(),))
+    watchdog.daemon = True
+    watchdog.start()
     try:
         from dataclasses import replace
         from agents.config import load_config
@@ -33,6 +45,7 @@ def _run(pipe, state, content):
             type(exc).__name__, os.path.basename(frame.filename), frame.lineno, frame.name)
         pipe.send({'error': 'engine_failed'})
     finally:
+        watchdog.cancel()
         pipe.close()
 
 

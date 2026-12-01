@@ -6,11 +6,11 @@ from psycopg2.extras import Json
 
 from agents.models import ConversationSession, ConversationPhase, UserInput
 from agents.persistence import session_to_dict
-from agents.conversation_formatter import WELCOME_MESSAGE
 from database.app_connection import transaction
 from repositories import chats as repo
 from repositories.users import profile
 from services.auth import member_transaction, digest
+from services.chat_actions import chat_action
 from services.chat_worker import run_turn
 
 
@@ -20,7 +20,7 @@ def create(member, title):
         age = p['age']
         stale_age = p['age_recorded_at'] and p['age_recorded_at'] < datetime.now(timezone.utc)-timedelta(days=365)
         session = ConversationSession(phase=ConversationPhase.COLLECTING, user_input=UserInput(
-            symptoms=[], age=None if stale_age else age, allergies=p['allergies'],
+            symptoms=[], age=None if stale_age else age, gender=p['gender'], allergies=p['allergies'],
             current_drug_ids=[m['drug_id'] for m in p['medications']],
             current_drug_names=[m['name'] for m in p['medications']]))
         if p['allergy_status'] != 'unknown':
@@ -31,12 +31,10 @@ def create(member, title):
         state.pop('turns')
         chat_id = str(uuid4())
         cursor.execute('''INSERT INTO app.chats(id,user_id,title,profile_version,profile_snapshot,session_state,next_sequence)
-            VALUES (%s,%s,%s,%s,%s,%s,2)''',
-            (chat_id, member.user_id, title, p['version'], Json(jsonable_encoder(p)), Json(state)))
-        opening = WELCOME_MESSAGE
+            VALUES (%s,%s,%s,%s,%s,%s,%s)''',
+            (chat_id, member.user_id, title, p['version'], Json(jsonable_encoder(p)), Json(state), 2 if stale_age else 1))
         if stale_age:
-            opening += '\n\n저장된 나이가 오래되었습니다. 현재 나이를 다시 알려주세요.'
-        repo.add_message(cursor, chat_id, 1, 'assistant', opening)
+            repo.add_message(cursor, chat_id, 1, 'assistant', '저장된 나이가 오래되었습니다. 현재 나이를 다시 알려주세요.')
     return {'id': chat_id, 'title': title}
 
 
@@ -67,6 +65,9 @@ def send(member, chat_id, content, client_id, confirm_profile=False):
         return claimed['result']
     try:
         output = run_turn(state, content)
+        action = chat_action(content, state, chat['profile_snapshot'])
+        if action:
+            output['metadata']['action'] = action
         output['metadata'] = repo.display_metadata(output['metadata'])
         repo.validate_output(output['content'], output['metadata'])
         saved_state = dict(output['state'])

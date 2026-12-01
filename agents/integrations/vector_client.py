@@ -18,9 +18,18 @@ _e5_model_loader: Optional[Callable[[], Any]] = None
 def _default_e5_model_loader() -> Any:
     """DE DrugVectorDB._embed()와 동일 device·모델명."""
     import torch
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
     from sentence_transformers import SentenceTransformer
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    try:
+        snapshot = snapshot_download(E5_MODEL_NAME, local_files_only=True)
+        # Interrupted downloads can leave a snapshot with configs but no weights.
+        if os.path.isfile(os.path.join(snapshot, "model.safetensors")):
+            return SentenceTransformer(snapshot, device=device, local_files_only=True)
+    except (LocalEntryNotFoundError, OSError):
+        pass
     return SentenceTransformer(E5_MODEL_NAME, device=device)
 
 
