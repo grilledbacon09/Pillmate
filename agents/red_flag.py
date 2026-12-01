@@ -55,6 +55,16 @@ def detect_red_flags(
             matched.append(keyword)
             reasons.append(f"'{keyword}' 감지: {reason}")
 
+    # 표현 변형(가슴이 조이는, 식은땀 등)까지 잡는 정규식 기반 감지 (service_router와 동일 규칙)
+    from agents.service_router import detect_emergency
+
+    regex_signal = detect_emergency(user_text or "")
+    if regex_signal.level in {"urgent", "critical"}:
+        for name, reason in zip(regex_signal.signals, regex_signal.reasons):
+            if name not in matched:
+                matched.append(name)
+                reasons.append(reason)
+
     has_red_flag = bool(matched) or user_describes_explicit_red_flag(combined_text)
     if has_red_flag and not matched:
         matched = [s for s in user_input.symptoms if s] or ["응급 징후"]
