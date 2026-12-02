@@ -16,6 +16,7 @@ from agents.integrations.mapping import (
     normalize_key,
 )
 from agents.integrations.types import DataBackend, DataProvenance, provenance_to_dict
+from agents.clinical_rules import curated_interactions_by_ingredients
 from agents.models import Drug
 
 MAX_DRUGS = 10
@@ -518,6 +519,63 @@ def build_interaction_graph(
                             **evidence,
                         }
                     )
+
+    # --- 큐레이션 규칙 오버레이 ---------------------------------------------------
+    # DUR 병용금기(Neo4j)에 없는 임상 주의 조합(예: 와파린 + NSAID)을 별도 타입으로 표시.
+    # DUR 데이터와 구분되도록 type=clinical_caution, curated=True, 출처에 '큐레이션 규칙' 명시.
+    ingredient_name_cache: Dict[str, List[str]] = {}
+
+    def ingredient_names(seq: str) -> List[str]:
+        if seq in ingredient_name_cache:
+            return ingredient_name_cache[seq]
+        names: List[str] = []
+        node = node_index.get(_drug_node_id(seq)) or {}
+        if node.get("label"):
+            names.append(str(node["label"]))
+        catalog_drug = lookup_drug_by_id(catalog, seq)
+        if catalog_drug:
+            names.append(catalog_drug.name_ko or "")
+            names.extend(str(x) for x in (catalog_drug.ingredient or []))
+        if backend_ok:
+            try:
+                for ing in graph.check_status(seq).get("ingredients") or []:
+                    if ing and ing.get("name_kor"):
+                        names.append(str(ing["name_kor"]))
+            except Exception:
+                pass
+        ingredient_name_cache[seq] = names
+        return names
+
+    for a, b in pairs:
+        for rule in curated_interactions_by_ingredients(ingredient_names(a), ingredient_names(b)):
+            drug_a, drug_b = _pair_key(a, b)
+            ik = _edge_id("curated", drug_a, drug_b, rule["message"][:40])
+            if ik in interaction_edge_keys:
+                continue
+            interaction_edge_keys.add(ik)
+            src_d, tgt_d = _drug_node_id(drug_a), _drug_node_id(drug_b)
+            if src_d in node_index and tgt_d in node_index:
+                node_index[src_d]["highlight"] = True
+                node_index[tgt_d]["highlight"] = True
+            add_edge(
+                {
+                    "id": ik,
+                    "source": src_d,
+                    "target": tgt_d,
+                    "kind": "interaction",
+                    "type": "clinical_caution",
+                    "directed": False,
+                    "level": "caution",            # 화면 범례상 '주의'로 표시
+                    "severity": rule["level"],     # high | moderate (큐레이션 규칙 기준)
+                    "verdict": "CAUTION",
+                    "curated": True,
+                    "ingredient_pair": [],
+                    "assessment_status": "interaction_found",
+                    "message": rule["message"],
+                    "evidence_source": rule["source"] + " (DUR 병용금기 아님)",
+                    "source_url": None,
+                }
+            )
 
     if backend_ok and include_ingredient_nodes:
         for seq in resolved_seqs:

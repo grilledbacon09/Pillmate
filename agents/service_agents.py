@@ -594,34 +594,9 @@ def handle_pharmacy(text: str, route: RouteDecision, session_state: Dict[str, An
 # 4. 특정 약 복용 가능 여부 / 약물 상호작용
 # ===========================================================================
 
-NSAIDS = ("이부프로펜", "덱시부프로펜", "나프록센", "케토프로펜", "록소프로펜", "펠루비프로펜", "디클로페낙",
-          "아세클로페낙", "세레콕시브", "아스피린")
-ANTICOAGULANTS = ("와파린", "아픽사반", "리바록사반", "다비가트란", "에독사반", "클로피도그렐")
-
-# 큐레이션 규칙: DUR 병용금기에는 없지만 임상적으로 중요한 조합 (출처를 Trace/답변에 명시)
-CURATED_RULES = [
-    (NSAIDS, ANTICOAGULANTS, "high",
-     "출혈 위험 증가 — 소염진통제(NSAID)는 위장 점막 손상과 혈소판 기능 억제를 일으켜, 항응고·항혈소판제와 함께 복용하면 위장관 출혈 등 출혈 위험이 커질 수 있습니다.",
-     "의약품 허가정보 사용상 주의사항(항응고제 병용 주의) 기반 큐레이션 규칙"),
-    (("아세트아미노펜", "타이레놀"), ("와파린",), "moderate",
-     "고용량·장기 복용 시 와파린의 항응고 효과(INR)가 증가할 수 있어, 단기·권장량 이내 사용과 의료진 확인이 필요합니다.",
-     "의약품 허가정보 사용상 주의사항 기반 큐레이션 규칙"),
-    (NSAIDS, NSAIDS, "moderate",
-     "같은 계열 소염진통제를 함께 복용하면 효과는 늘지 않고 위장관 출혈·신장 부작용 위험만 커집니다.",
-     "효능군 중복 큐레이션 규칙"),
-]
+from agents.clinical_rules import ANTICOAGULANTS, CURATED_RULES, NSAIDS, curated_interactions  # noqa: E402,F401
 
 _LEVEL_KO = {"ban": "병용금기", "high": "높음", "moderate": "주의", "caution": "주의", "low": "낮음"}
-
-
-def curated_interactions(a: str, b: str) -> List[Dict[str, Any]]:
-    out = []
-    for g1, g2, level, msg, src in CURATED_RULES:
-        if (a in g1 and b in g2) or (b in g1 and a in g2):
-            if a == b:
-                continue
-            out.append({"pair": [a, b], "level": level, "message": msg, "source": src, "type": "curated_rule"})
-    return out
 
 
 def _catalog_products(target: str, drugs: List[Any], limit: int = 3) -> List[Any]:
@@ -647,30 +622,35 @@ def _dur_hits(products: List[Any], current: List[str]) -> List[Dict[str, Any]]:
     return hits
 
 
-def _graph_hits(config, current: List[str], target: str) -> Tuple[str, List[Dict[str, Any]], str]:
-    """Graph DB(Neo4j) 상호작용 조회. (status, findings, note)."""
+def _graph_hits(config, current: List[str], target: str) -> Tuple[str, List[Dict[str, Any]], str, List[Dict[str, str]]]:
+    """Graph DB(Neo4j) 상호작용 조회. (status, findings, note, 복용약 제품 매핑).
+
+    와파린 같은 전문의약품은 OTC 카탈로그(drugs.json)에 없으므로, 품목기준코드는 Neo4j에서 찾는다.
+    """
+    resolved: List[Dict[str, str]] = []
     try:
         from agents.integrations.factory import create_graph_client
         from agents.integrations.types import DataBackend
         graph = create_graph_client(config)
         if graph.backend in (DataBackend.DISABLED,):
-            return "skipped", [], "Graph DB 비활성화(USE_DE_GRAPH=false)"
+            return "skipped", [], "Graph DB 비활성화(USE_DE_GRAPH=false)", resolved
         seqs = []
         for name in current:
             rows = graph.find_drug(name, limit=1) or []
             if rows and rows[0].get("item_seq"):
                 seqs.append(str(rows[0]["item_seq"]))
+                resolved.append({"item_seq": str(rows[0]["item_seq"]), "name": rows[0].get("name") or name, "query": name})
         trows = graph.find_drug(target, limit=1) or []
         if not trows or not seqs:
-            return "warning", [], "Graph DB에서 제품 매핑 실패 또는 연결 불가"
+            return "warning", [], "Graph DB에서 제품 매핑 실패 또는 연결 불가", resolved
         findings = graph.check_interactions(seqs, str(trows[0]["item_seq"])) or []
         try:
             graph.close()
         except Exception:
             pass
-        return "success", findings, f"Neo4j 조회 {len(findings)}건"
+        return "success", findings, f"Neo4j 조회 {len(findings)}건 (DUR 기준)", resolved
     except Exception as exc:
-        return "failed", [], f"Graph DB 조회 오류: {type(exc).__name__}"
+        return "failed", [], f"Graph DB 조회 오류: {type(exc).__name__}", resolved
 
 
 def _vector_hits(config, query: str) -> Tuple[str, List[str], str]:
@@ -757,7 +737,7 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
     for c in current:
         findings += curated_interactions(c, main)
     dur = _dur_hits(products, current)
-    gstatus, gfind, gnote = ("skipped", [], "복용 중인 약 없음") if not current else _graph_hits(config, current, main)
+    gstatus, gfind, gnote, current_products = ("skipped", [], "복용 중인 약 없음", []) if not current else _graph_hits(config, current, main)
     for f in gfind:
         findings.append({"pair": [f.get("current_drug", "?"), main], "level": f.get("level", "caution"),
                          "message": f.get("message", ""), "source": f.get("source", "Neo4j DUR"), "type": f.get("type")})
@@ -839,8 +819,14 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
             t = e['text'] if len(e['text']) <= 120 else e['text'][:119] + "…"
             lines.append(f"- {e['label']}: {t}")
     lines.append("")
-    cited_products = products[:2]
-    src = [f"{p.name_ko} (품목기준코드 {p.drug_id}, 식약처 의약품 허가정보)" for p in cited_products]
+    # 출처/그래프 전달용 제품: 약물마다 대표 제품 1개 (복용약은 Neo4j 매핑, 대상 약은 카탈로그 1순위)
+    cited_products = [{"item_seq": c["item_seq"], "name": c["name"], "role": "current"} for c in current_products]
+    if products:
+        cited_products.append({"item_seq": products[0].drug_id, "name": products[0].name_ko, "role": "target"})
+    src = [f"{c['name']} (품목기준코드 {c['item_seq']}, 식약처 의약품 허가정보)" for c in cited_products]
+    unresolved = [c for c in current if c not in {x["query"] for x in current_products}]
+    if unresolved:
+        src.append(f"{', '.join(unresolved)}: 품목기준코드 미확인(Neo4j 매핑 실패)")
     if gstatus == "success":
         src.append("Neo4j 약물 상호작용 그래프 (DUR)")
     if findings and any(f["type"] == "curated_rule" for f in findings):
@@ -857,7 +843,8 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
                    summary="응답에 검색 근거 출처(품목기준코드) 포함 여부 검증",
                    decision={"sources_cited": cited, "risk_level": risk})
     sources = {"drug_check": {"interaction_only": interaction_only,
-                              "cited_products": [{"item_seq": p.drug_id, "name": p.name_ko} for p in cited_products],
+                              "cited_products": cited_products,
+                              "drug_names": current + [main],
                               "target": main, "current": current, "risk_level": risk,
                               "products": [{"item_seq": p.drug_id, "name": p.name_ko} for p in products],
                               "findings": findings}}
