@@ -621,6 +621,12 @@ _EFFECT_TEXT_RE = [("출혈", r"출혈|항응고"), ("독성 증가", r"독성")
                    ("작용 감소", r"작용[을이가]?\s*(감소|저하|약화)"), ("신장", r"신장|신독성"), ("위장관", r"위장|궤양")]
 
 
+def _balanced(text: str) -> str:
+    """허가 문서 문장을 '다.'에서 자르며 괄호가 열린 채 끝난 경우 짝을 맞춤 (표시용)"""
+    text = (text or "").strip()
+    return text + ")" * max(0, text.count("(") - text.count(")"))
+
+
 def _effect_tags(f: Dict[str, Any]) -> List[str]:
     tags = list(f.get("effects") or [])
     for name, pat in _EFFECT_TEXT_RE:                 # DUR 사유 문장처럼 태그가 없으면 문장에서 추정
@@ -824,7 +830,7 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
         level = f.get("level", "caution")
         findings.append({"pair": [f.get("current_ingredient") or f.get("current_drug", "?"), main], "level": level,
                          "severity": "high" if level == "ban" else (f.get("severity") or "moderate"),
-                         "message": f.get("message", ""), "source": f.get("source") or "Neo4j", "type": f.get("type"),
+                         "message": _balanced(f.get("message", "")), "source": f.get("source") or "Neo4j", "type": f.get("type"),
                          "effects": f.get("effects") or [], "reviewed": f.get("reviewed")})
     neo4j_ban = any(f.get("type") == "contraindication" for f in gfind)
     for h in dur:
@@ -945,7 +951,7 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
     if unresolved:
         src.append(f"{', '.join(unresolved)}: 품목기준코드 미확인(Neo4j 매핑 실패)")
     if gstatus == "success":
-        src.append("Neo4j 약물 상호작용 그래프 (식약처 DUR)")
+        src.append("Neo4j 약물 상호작용 그래프 (식약처 DUR·허가정보)")
     if any(f.get("type") == "label_caution" for f in findings):
         src.append("식약처 의약품 허가정보 사용상의 주의사항 (병용 주의)")
     lines.append("**출처**: " + ("; ".join(src) if src else "검색된 의약품 정보 없음"))

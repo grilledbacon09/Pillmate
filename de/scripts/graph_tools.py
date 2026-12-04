@@ -128,7 +128,10 @@ WHERE ($barcode IS NOT NULL AND $barcode IN d.bar_codes)
 RETURN d.item_seq AS item_seq, d.name AS name, d.manufacturer AS manufacturer,
        d.etc_otc AS etc_otc, d.is_otc AS is_otc, d.is_active AS is_active
 ORDER BY CASE WHEN replace(d.name, ' ', '') = $name THEN 0 ELSE 1 END,
-         d.is_active DESC, d.is_otc DESC, size(d.name)
+         d.is_active DESC,
+         CASE WHEN d.name CONTAINS '수출' THEN 1 ELSE 0 END,      // 수출용·수출명 제품은 국내 대표 제품으로 쓰지 않음
+         coalesce(d.is_finished_drug, true) DESC,                  // 원료의약품보다 완제의약품
+         d.is_otc DESC, size(d.name)
 LIMIT $limit
 """
 
@@ -247,7 +250,7 @@ class DrugGraph:
     # ── 1. 제품 찾기 ───────────────────────
     def find_drug(self, query: str, limit: int = 10, otc_only: bool = False) -> list[dict]:
         """제품명(부분 일치) / 바코드(13자리) / 품목기준코드(9자리) → 제품 후보 목록
-        정렬: 이름 완전 일치 → 허가 유효 → 일반의약품 → 이름이 짧은 순
+        정렬: 이름 완전 일치 → 허가 유효 → 수출용 아님 → 완제의약품 → 일반의약품 → 이름이 짧은 순
         otc_only=False(기본): 복용 중인 약 입력용 — 전문의약품도 찾아야 금기 검사가 됨
         otc_only=True       : 추천·안내할 약을 찾을 때 — 허가 유효한 일반의약품만
         """
