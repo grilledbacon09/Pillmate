@@ -40,3 +40,10 @@ airflow.cfg
 # 체크 스크립트 (개발용)
 scripts/ingestion/check_*.py
 scripts/ingestion/site_structure/
+
+# DE 분석·추출 결과물 (스크립트로 매번 다시 생성)
+de/scripts/label_check.csv
+de/scripts/etl/label_interactions_review.csv
+
+# 테스트 캐시
+.pytest_cache/

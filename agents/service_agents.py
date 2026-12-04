@@ -419,7 +419,7 @@ def handle_schedule(text: str, route: RouteDecision, session_state: Dict[str, An
         step_id="schedule_builder", agent="Schedule Builder", status="success",
         summary=f"시간순 복용표 {len(rows)}행 생성 (처방 횟수 변경 없음)",
         decision={"rows": [list(r) for r in rows], "notes": notes, "interaction_conflicts": conflicts},
-        data_sources=["session_state.schedule", "curated_interaction_rules"],
+        data_sources=["session_state.schedule", "neo4j (DUR + 허가정보 병용 주의)"],
     )
     trace.add_step(
         step_id="validator", agent="Validator", status="success" if not notes else "warning",
@@ -594,7 +594,49 @@ def handle_pharmacy(text: str, route: RouteDecision, session_state: Dict[str, An
 # 4. 특정 약 복용 가능 여부 / 약물 상호작용
 # ===========================================================================
 
-from agents.clinical_rules import ANTICOAGULANTS, CURATED_RULES, NSAIDS, curated_interactions  # noqa: E402,F401
+# 소개 문장용 (상호작용 판단에는 쓰지 않음 — 판단은 Neo4j DUR·허가정보 데이터)
+NSAIDS = ("이부프로펜", "덱시부프로펜", "나프록센", "케토프로펜", "록소프로펜", "펠루비프로펜", "디클로페낙",
+          "아세클로페낙", "세레콕시브", "아스피린", "케토롤락")
+
+# 효과 태그(etl_label_interaction.py EFFECT_TAGS) → 답변 문장. 앞쪽일수록 우선
+EFFECT_PHRASE = [
+    ("출혈", "출혈 위험이 커질 수 있습니다",
+     "이미 복용했다면 검은 변, 잇몸·코피 출혈, 멍이 잘 드는 증상이 있는지 살피고, 나타나면 바로 진료를 받으세요."),
+    ("독성 증가", "부작용(독성)이 커질 수 있습니다",
+     "이미 복용했다면 발열·인후통, 입안 헐음, 멍, 소변량 감소가 있는지 살피고, 나타나면 바로 진료를 받으세요."),
+    ("QT·부정맥", "심장 리듬 이상(QT 연장) 위험이 커질 수 있습니다", "두근거림, 어지러움, 실신이 있으면 바로 진료를 받으세요."),
+    ("세로토닌 증후군", "세로토닌 증후군 위험이 있습니다", "고열, 떨림, 혼란이 있으면 즉시 응급실을 방문하세요."),
+    ("저혈당", "저혈당 위험이 커질 수 있습니다", "식은땀·떨림·어지러움이 있으면 당분을 섭취하고 진료를 받으세요."),
+    ("중추신경", "졸음·진정 작용이 강해질 수 있습니다", "운전이나 위험한 기계 조작을 피하세요."),
+    ("혈중농도 상승", "한쪽 약의 혈중 농도가 올라갈 수 있습니다", ""),
+    ("작용 증강", "약의 작용이 지나치게 강해질 수 있습니다", ""),
+    ("작용 감소", "약효가 줄어들 수 있습니다", ""),
+    ("혈중농도 저하", "한쪽 약의 효과가 줄어들 수 있습니다", ""),
+    ("신장", "신장에 부담이 커질 수 있습니다", ""),
+    ("위장관", "위장관 부작용이 커질 수 있습니다", ""),
+]
+_EFFECT_TEXT_RE = [("출혈", r"출혈|항응고"), ("독성 증가", r"독성"), ("QT·부정맥", r"QT|부정맥"),
+                   ("세로토닌 증후군", r"세로토닌"), ("저혈당", r"저혈당"), ("중추신경", r"진정|졸음|중추"),
+                   ("혈중농도 상승", r"농도[가를이]?\s*(증가|상승)"), ("작용 증강", r"작용[을이가]?\s*(증강|증가|강화)"),
+                   ("작용 감소", r"작용[을이가]?\s*(감소|저하|약화)"), ("신장", r"신장|신독성"), ("위장관", r"위장|궤양")]
+
+
+def _effect_tags(f: Dict[str, Any]) -> List[str]:
+    tags = list(f.get("effects") or [])
+    for name, pat in _EFFECT_TEXT_RE:                 # DUR 사유 문장처럼 태그가 없으면 문장에서 추정
+        if name not in tags and re.search(pat, f.get("message") or ""):
+            tags.append(name)
+    return tags
+
+
+def _effect_and_aftercare(findings: List[Dict[str, Any]]) -> Tuple[str, str]:
+    tags = {t for f in findings for t in _effect_tags(f)}
+    for name, phrase, after in EFFECT_PHRASE:
+        if name in tags:
+            return phrase, after
+    return "", ""
+
+
 
 _LEVEL_KO = {"ban": "병용금기", "high": "높음", "moderate": "주의", "caution": "주의", "low": "낮음"}
 
@@ -638,10 +680,11 @@ def _dur_hits(products: List[Any], current: List[str]) -> List[Dict[str, Any]]:
     return list(hits.values())
 
 
-def _graph_hits(config, current: List[str], target: str) -> Tuple[str, List[Dict[str, Any]], str, List[Dict[str, str]]]:
-    """Graph DB(Neo4j) 상호작용 조회. (status, findings, note, 복용약 제품 매핑).
+def _graph_check(config, current: List[str], target: str, age: Optional[int] = None):
+    """Neo4j assess: 복용약 vs 대상 약 상호작용(DUR 병용금기 + 허가정보 병용 주의 + 중복) + 대상 약의 DUR 환자군 제한(노인·임부·소아)
 
-    와파린 같은 전문의약품은 OTC 카탈로그(drugs.json)에 없으므로, 품목기준코드는 Neo4j에서 찾는다.
+    반환: (status, interaction_findings, restriction_findings, note, 복용약 제품 매핑, 대상 약 제품)
+    와파린 같은 전문의약품은 OTC 카탈로그(drugs.json)에 없으므로 품목기준코드는 Neo4j에서 찾는다.
     """
     resolved: List[Dict[str, str]] = []
     try:
@@ -649,7 +692,7 @@ def _graph_hits(config, current: List[str], target: str) -> Tuple[str, List[Dict
         from agents.integrations.types import DataBackend
         graph = create_graph_client(config)
         if graph.backend in (DataBackend.DISABLED,):
-            return "skipped", [], "Graph DB 비활성화(USE_DE_GRAPH=false)", resolved
+            return "skipped", [], [], "Graph DB 비활성화(USE_DE_GRAPH=false)", resolved, None
         seqs = []
         for name in current:
             rows = graph.find_drug(name, limit=1) or []
@@ -657,16 +700,33 @@ def _graph_hits(config, current: List[str], target: str) -> Tuple[str, List[Dict
                 seqs.append(str(rows[0]["item_seq"]))
                 resolved.append({"item_seq": str(rows[0]["item_seq"]), "name": rows[0].get("name") or name, "query": name})
         trows = graph.find_drug(target, limit=1) or []
-        if not trows or not seqs:
-            return "warning", [], "Graph DB에서 제품 매핑 실패 또는 연결 불가", resolved
-        findings = graph.check_interactions(seqs, str(trows[0]["item_seq"])) or []
+        if not trows:
+            return "warning", [], [], "Graph DB에서 대상 약 제품 매핑 실패", resolved, None
+        target_product = {"item_seq": str(trows[0]["item_seq"]), "name": trows[0].get("name") or target}
+        out = graph.assess(seqs, target_product["item_seq"], age=age)
         try:
             graph.close()
         except Exception:
             pass
-        return "success", findings, f"Neo4j 조회 {len(findings)}건 (DUR 기준)", resolved
+        if not out.ok:
+            return "failed", [], [], f"Graph DB 조회 실패: {out.error or out.backend.value}", resolved, target_product
+        fs = (out.payload or {}).get("findings") or []
+        inter = [f for f in fs if f.get("type") != "restriction"]
+        restr = [f for f in fs if f.get("type") == "restriction" and f.get("applies") is not False]
+        return "success", inter, restr, f"Neo4j 조회: 상호작용 {len(inter)}건, 환자군 제한 {len(restr)}건", resolved, target_product
     except Exception as exc:
-        return "failed", [], f"Graph DB 조회 오류: {type(exc).__name__}", resolved
+        return "failed", [], [], f"Graph DB 조회 오류: {type(exc).__name__}", resolved, None
+
+
+def make_graph_pair_checker(config):
+    """복용 스케줄용: 약 이름 두 개 → Neo4j 상호작용(병용금기·병용 주의) [{message, level}]. 그래프 미연결이면 []"""
+    def check(a: str, b: str) -> List[Dict[str, Any]]:
+        status, inter, _, _, _, _ = _graph_check(config, [a], b)
+        if status != "success":
+            return []
+        return [{"message": f.get("message") or "", "level": f.get("level") or "caution"}
+                for f in inter if f.get("type") in ("contraindication", "label_caution")]
+    return check
 
 
 def _vector_hits(config, query: str) -> Tuple[str, List[str], str]:
@@ -747,37 +807,53 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
                    summary=f"질의 관련 근거 문장 {len(evid)}개 선별",
                    evidence=[{"label": e["label"], "snippet": e["text"][:150], "item_seq": e["item_seq"]} for e in evid])
 
-    # --- 상호작용 / 안전성 ---
+    # --- 상호작용 / 안전성 (Neo4j: DUR 병용금기 + 허가정보 병용 주의 + DUR 환자군 제한) ---
     findings: List[Dict[str, Any]] = []
-    for c in current:
-        findings += curated_interactions(c, main)
     dur = _dur_hits(products, current)
-    gstatus, gfind, gnote, current_products = ("skipped", [], "복용 중인 약 없음", []) if not current else _graph_hits(config, current, main)
+    age_flag = bool(age and age >= 65)
+    if current or age_flag:
+        gstatus, gfind, grestr, gnote, current_products, graph_target = _graph_check(config, current, main, age)
+    else:
+        gstatus, gfind, grestr, gnote, current_products, graph_target = "skipped", [], [], "복용 중인 약 없음", [], None
+    seen = set()
     for f in gfind:
-        findings.append({"pair": [f.get("current_drug", "?"), main], "level": f.get("level", "caution"),
-                         "message": f.get("message", ""), "source": f.get("source", "Neo4j DUR"), "type": f.get("type")})
+        key = (f.get("type"), f.get("current_ingredient"), f.get("message"))
+        if key in seen:
+            continue
+        seen.add(key)
+        level = f.get("level", "caution")
+        findings.append({"pair": [f.get("current_ingredient") or f.get("current_drug", "?"), main], "level": level,
+                         "severity": "high" if level == "ban" else (f.get("severity") or "moderate"),
+                         "message": f.get("message", ""), "source": f.get("source") or "Neo4j", "type": f.get("type"),
+                         "effects": f.get("effects") or [], "reviewed": f.get("reviewed")})
     neo4j_ban = any(f.get("type") == "contraindication" for f in gfind)
     for h in dur:
         if neo4j_ban:  # Neo4j와 카탈로그가 같은 DUR 데이터를 가리키면 한 줄만
             continue
-        findings.append({"pair": [h["with"], main], "level": "ban",
+        findings.append({"pair": [h["with"], main], "level": "ban", "severity": "high",
                          "message": f"식약처 DUR 병용금기로 등록된 조합입니다 (예: {h['entry']})",
-                         "source": h["source"], "type": "dur"})
-    # 판정 근거 순서: DUR 병용금기 → 큐레이션 규칙(주의/기전)
-    findings.sort(key=lambda f: 0 if f.get("level") == "ban" else 1)
-    age_flag = bool(age and age >= 65)
+                         "source": h["source"], "type": "dur", "effects": []})
+    # 판정 근거 순서: DUR 병용금기 → 허가정보 병용 주의(심각도 높은 순) → 중복
+    order = {"contraindication": 0, "dur": 0, "label_caution": 1}
+    findings.sort(key=lambda f: (order.get(f.get("type"), 2), 0 if f.get("severity") == "high" else 1))
+    restrictions = [{"group": r.get("group_name") or r.get("group"), "level": r.get("level"),
+                     "message": r.get("message") or "", "source": r.get("source") or "식약처 DUR"} for r in grestr]
+    # 복용약이 있는데 그래프를 못 봤으면 '병용 주의'는 확인 불가 → 안전하다고 말하지 않음
+    graph_unchecked = bool(current) and gstatus != "success"
     allergy_flag = [a for a in allergies if a and (a in main or main in a)]
-    risk = "high" if any(f["level"] in ("ban", "high") for f in findings) or allergy_flag else (
-        "moderate" if findings or age_flag else "low")
+    risk = "high" if any(f["level"] == "ban" or f.get("severity") == "high" for f in findings) or allergy_flag \
+        or any(r["level"] == "ban" for r in restrictions) else (
+        "moderate" if findings or restrictions or graph_unchecked else "low")
     trace.add_step(
         step_id="safety_agent", agent="Interaction / Safety", status="warning" if risk != "low" else "success",
-        summary=f"상호작용 {len(findings)}건, 고령 {'예' if age_flag else '아니오'} → 위험도 {risk}",
+        summary=f"상호작용 {len(findings)}건, 환자군 제한 {len(restrictions)}건 → 위험도 {risk}"
+                + (" (Graph DB 미확인)" if graph_unchecked else ""),
         input_summary={"current": current, "target": main, "age": age},
-        decision={"risk_level": risk, "findings": findings, "graph_status": gstatus, "graph_note": gnote,
-                  "dur_hits": len(dur), "allergy_conflict": allergy_flag},
-        data_sources=["curated_interaction_rules", "drugs.json combination_contraindication"]
-                     + (["neo4j"] if gstatus == "success" else []),
-        warnings=[gnote] if gstatus in ("warning", "failed") else [],
+        decision={"risk_level": risk, "findings": findings, "restrictions": restrictions, "graph_status": gstatus,
+                  "graph_note": gnote, "dur_hits": len(dur), "allergy_conflict": allergy_flag},
+        data_sources=["drugs.json combination_contraindication"]
+                     + (["neo4j (DUR + 허가정보 병용 주의)"] if gstatus == "success" else []),
+        warnings=[gnote] if gstatus in ("warning", "failed") or graph_unchecked else [],
     )
 
     # --- 답변 생성 ---
@@ -791,14 +867,17 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
             lines.append("| 대상 약물 | 위험도 | 내용 | 근거 |")
             lines.append("|---|---|---|---|")
             for f in findings:
-                tag = "기전 설명" if f.get("type") == "curated_mechanism" else _LEVEL_KO.get(f['level'], f['level'])
+                tag = _LEVEL_KO.get(f['level'], f['level']) if f['level'] == "ban" else (
+                    "높음" if f.get("severity") == "high" else "주의")
                 lines.append(f"| {' + '.join(f['pair'])} | {tag} | {f['message']} | {f['source']} |")
         else:
-            lines.append("조회한 데이터(DUR 병용금기, Graph DB, 주의 규칙)에서 확인된 상호작용은 없습니다. 다만 모든 상호작용이 데이터에 포함된 것은 아니므로 약사와 확인하세요.")
+            lines.append("조회한 데이터(식약처 DUR 병용금기, 허가정보 병용 주의)에서 확인된 상호작용은 없습니다. 다만 모든 상호작용이 데이터에 포함된 것은 아니므로 약사와 확인하세요."
+                         if not graph_unchecked else
+                         "약물 상호작용 데이터(Graph DB)에 연결되지 않아 병용 주의 여부를 확인하지 못했습니다. 함께 복용하기 전에 약사와 확인하세요.")
     elif risk == "high":
         others = ", ".join(current) if current else ""
         is_ban = any(f.get("level") == "ban" for f in findings)
-        effect = next((f["effect"] for f in findings if f.get("effect")), "")
+        effect, aftercare = _effect_and_aftercare(findings)
         if is_ban:
             lines.append(f"**{_josa(others, '과와')} {_josa(main, '은는')} 식약처 DUR 병용금기 조합입니다.**"
                          + (f" 함께 복용하면 {effect}." if effect else ""))
@@ -811,16 +890,15 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
         lines.append("")
         lines.append("**판단 근거**")
         for f in findings:
-            tag = "기전" if f.get("type") == "curated_mechanism" else _LEVEL_KO.get(f["level"], f["level"])
+            tag = "병용금기" if f["level"] == "ban" else ("병용 주의·높음" if f.get("severity") == "high" else "주의")
             lines.append(f"- [{tag}] {f['message']} (출처: {f['source']})")
-        if age_flag:
-            lines.append("- 고령자(65세 이상)는 소염진통제 복용 시 위장관 출혈·신장 부작용 위험이 더 높습니다.")
+        for r in restrictions:
+            lines.append(f"- [{r['group']}] {r['message']} (출처: {r['source']})")
         if allergy_flag:
             lines.append(f"- 등록된 알레르기({', '.join(allergy_flag)})와 관련된 성분입니다.")
         lines.append("")
         lines.append("**대신 이렇게 하세요**")
-        lines.append(f"- {others} 처방 의사나 약사에게 함께 써도 되는 약을 먼저 확인하세요.")
-        aftercare = next((f["aftercare"] for f in findings if f.get("aftercare")), "")
+        lines.append(f"- {others + ' ' if others else ''}처방 의사나 약사에게 함께 써도 되는 약을 먼저 확인하세요.")
         lines.append(f"- {aftercare or '이미 복용했다면 평소와 다른 증상이 있는지 살피고, 나타나면 바로 진료를 받으세요.'}")
     else:
         lines.append(f"**{main}**{'은' if _josa(main, '은는').endswith('은') else '는'} 두통·치통·생리통 등의 통증과 발열 완화에 사용하는 비스테로이드성 소염진통제(NSAID)입니다."
@@ -833,13 +911,19 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
             status.append("기저질환 없음")
         if age:
             status.append(f"{age}{'대' if age % 10 == 0 else '세'}")
-        lines.append(f"제공된 건강정보({', '.join(status) or '추가 정보 없음'})상 특별한 상호작용이나 금기는 확인되지 않았습니다. "
-                     "다만 제품별 복용 지침과 주의사항을 확인하고 복용하세요.")
+        if graph_unchecked:
+            lines.append("약물 상호작용 데이터(Graph DB)에 연결되지 않아 복용 중인 약과의 병용 주의 여부는 확인하지 못했습니다. "
+                         "함께 복용하기 전에 약사와 확인하세요.")
+        elif findings or restrictions:
+            lines.append(f"제공된 건강정보({', '.join(status) or '추가 정보 없음'})를 기준으로 다음 사항에 주의가 필요합니다.")
+        else:
+            lines.append(f"제공된 건강정보({', '.join(status) or '추가 정보 없음'})상 특별한 상호작용이나 금기는 확인되지 않았습니다. "
+                         "다만 제품별 복용 지침과 주의사항을 확인하고 복용하세요.")
         if risk == "moderate":
             for f in findings:
                 lines.append(f"- 주의: {f['message']} (출처: {f['source']})")
-            if age_flag:
-                lines.append("- 65세 이상은 위장관 출혈·신장 부작용에 더 주의가 필요합니다.")
+            for r in restrictions:
+                lines.append(f"- {r['group']}: {r['message']} (출처: {r['source']})")
         if products:
             dose = _sentence_with(products[0].dosage, r"경증|동통이나\s*감기|두통", 200) or _sentence_with(products[0].dosage, r"1회", 200)
             if dose:
@@ -861,9 +945,9 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
     if unresolved:
         src.append(f"{', '.join(unresolved)}: 품목기준코드 미확인(Neo4j 매핑 실패)")
     if gstatus == "success":
-        src.append("Neo4j 약물 상호작용 그래프 (DUR)")
-    if findings and any(f["type"] in ("curated_rule", "curated_mechanism") for f in findings):
-        src.append("허가정보 사용상 주의사항 기반 상호작용 규칙")
+        src.append("Neo4j 약물 상호작용 그래프 (식약처 DUR)")
+    if any(f.get("type") == "label_caution" for f in findings):
+        src.append("식약처 의약품 허가정보 사용상의 주의사항 (병용 주의)")
     lines.append("**출처**: " + ("; ".join(src) if src else "검색된 의약품 정보 없음"))
     lines.append("")
     lines.append("※ 일반 정보 제공이며 진단·처방을 대신하지 않습니다.")

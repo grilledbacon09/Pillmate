@@ -109,6 +109,8 @@ DEFAULT_MESSAGE = {
     "current_contraindication": "지금 함께 복용 중인 약끼리 병용금기 성분이 있습니다. 약사·의사와 상담하세요.",
     "current_duplicate": "지금 복용 중인 약끼리 같은 성분이 중복됩니다. 1일 총 복용량을 확인하세요.",
     "effect_duplicate": "같은 효능군의 약입니다. 함께 먹으면 효과·부작용이 겹칠 수 있습니다.",
+    "label_caution": "함께 복용 시 주의가 필요한 조합입니다 (식약처 허가정보 사용상의 주의사항).",
+    "current_label_caution": "지금 복용 중인 약끼리 함께 복용 시 주의가 필요한 조합이 있습니다 (허가정보 사용상의 주의사항).",
     "PREGNANT": "임부에게 사용을 피해야 하는 성분입니다 (식약처 임부금기).",
     "PEDIATRIC": "해당 연령에 사용을 피해야 하는 성분입니다 (식약처 특정연령대금기).",
     "ELDERLY": "노인에게 주의가 필요한 성분입니다 (식약처 노인주의).",
@@ -160,6 +162,29 @@ WHERE a.item_seq IN $seqs AND b.item_seq IN $seqs AND a.item_seq < b.item_seq
 RETURN DISTINCT a.item_seq AS a_seq, a.name AS a_drug, ia.code AS a_code, ia.name_kor AS a_ingredient,
        b.item_seq AS b_seq, b.name AS b_drug, ib.code AS b_code, ib.name_kor AS b_ingredient,
        e.latest_reason AS reason, e.reasons AS reasons, e.conditions AS conditions,
+       e.source AS source, e.source_url AS source_url
+"""
+
+# 허가정보 '병용 주의' (load_graph.py label_caution, DUR 병용금기에 없는 상호작용)
+Q_LABEL_CAUTION = """
+MATCH (cand:Drug {item_seq: $candidate})-[:CONTAINS]->(ki:Ingredient)-[e:INTERACTS_CAUTION]-(ci:Ingredient)
+      <-[:CONTAINS]-(cur:Drug)
+WHERE cur.item_seq IN $current AND cur.item_seq <> $candidate
+RETURN DISTINCT 'label_caution' AS type,
+       cur.item_seq AS current_seq, cur.name AS current_drug,
+       ci.code AS current_code, ci.name_kor AS current_ingredient,
+       ki.code AS candidate_code, ki.name_kor AS candidate_ingredient,
+       e.evidence[0] AS reason, e.evidence AS reasons, e.effects AS effects, e.severity AS severity,
+       e.reviewed AS reviewed, e.support AS support, e.evidence_from AS evidence_from,
+       e.source AS source, e.source_url AS source_url
+"""
+
+Q_PAIR_LABEL = """
+MATCH (a:Drug)-[:CONTAINS]->(ia:Ingredient)-[e:INTERACTS_CAUTION]-(ib:Ingredient)<-[:CONTAINS]-(b:Drug)
+WHERE a.item_seq IN $seqs AND b.item_seq IN $seqs AND a.item_seq < b.item_seq
+RETURN DISTINCT a.item_seq AS a_seq, a.name AS a_drug, ia.code AS a_code, ia.name_kor AS a_ingredient,
+       b.item_seq AS b_seq, b.name AS b_drug, ib.code AS b_code, ib.name_kor AS b_ingredient,
+       e.evidence[0] AS reason, e.effects AS effects, e.severity AS severity, e.reviewed AS reviewed,
        e.source AS source, e.source_url AS source_url
 """
 
@@ -281,6 +306,8 @@ class DrugGraph:
         - duplicate_ingredient : 같은 성분 중복 (caution) — 성분 코드 또는 정규화한 성분명이 같으면 중복
                                  기본은 DUR 대상·용량 제한 성분만 (비타민 등 제외), all_duplicates=True면 전부
         - effect_duplicate     : 같은 효능군 (caution)
+        - label_caution        : 허가정보 '병용 주의' (caution, severity=high|moderate, reviewed=검수 여부)
+                                 DUR 병용금기에 없는 상호작용 (예: 이부프로펜 + 와파린 → 출혈 위험)
         """
         current = [c for c in current if c and c != candidate]
         if not current:
@@ -303,6 +330,7 @@ class DrugGraph:
                              "reason": None, "reasons": None, "conditions": None,
                              "source": "성분 비교 (식약처 허가정보 주성분)", "source_url": None})
 
+        rows.extend(self._run(Q_LABEL_CAUTION, current=current, candidate=candidate))
         for r in self._run(Q_EFFECT_DUP, current=current, candidate=candidate):
             # 같은 성분이라 이미 '성분 중복'으로 잡힌 건 효능군 중복으로 다시 넣지 않음
             if (r["current_seq"], canon_ingredient(r["candidate_ingredient"])) in dup_names \
@@ -331,6 +359,13 @@ class DrugGraph:
                         "reason": r["reason"], "reasons": r["reasons"], "conditions": r["conditions"],
                         "source": r["source"], "source_url": r["source_url"], "level": "ban",
                         "message": r["reason"] or DEFAULT_MESSAGE["current_contraindication"]})
+        for r in self._run(Q_PAIR_LABEL, seqs=current):
+            out.append({"type": "current_label_caution",
+                        "drug_a_seq": r["a_seq"], "drug_a": r["a_drug"], "code_a": r["a_code"], "ingredient_a": r["a_ingredient"],
+                        "drug_b_seq": r["b_seq"], "drug_b": r["b_drug"], "code_b": r["b_code"], "ingredient_b": r["b_ingredient"],
+                        "reason": r["reason"], "effects": r["effects"], "severity": r["severity"], "reviewed": r["reviewed"],
+                        "source": r["source"], "source_url": r["source_url"], "level": "caution",
+                        "message": r["reason"] or DEFAULT_MESSAGE["current_label_caution"]})
         drugs = self._drug_ingredients(current)
         for i, sa in enumerate(current):
             for sb in current[i + 1:]:
@@ -407,19 +442,24 @@ class DrugGraph:
           type = CONTAINS               제품 → 성분 (금기·중복에 걸린 연결은 highlight=True)
                  CONTRAINDICATED_WITH   성분 ↔ 성분 병용금기 (복용약끼리도 포함)
                  DUPLICATE_INGREDIENT   코드는 다르지만 같은 성분 (예: 아세트아미노펜 ↔ 아세트아미노펜 제피세립)
+                 INTERACTS_CAUTION      성분 ↔ 성분 허가정보 병용 주의 (예: 이부프로펜 ↔ 와파린)
         같은 성분 코드를 두 약 이상이 가지면 그 성분 노드 하나에 여러 약이 연결되고, issues에 'duplicate'가 붙음
-        issues: ['contraindication'] / ['duplicate'] / 둘 다 / []
+        issues: ['contraindication'] / ['caution'] / ['duplicate'] / 여러 개 / []
         dur_only=True면 DUR 대상 성분과 문제가 있는 성분만 표시 (생약 복합제처럼 성분이 많을 때)
         """
         seqs = list(dict.fromkeys([*current, *([candidate] if candidate else [])]))
         drugs = self._drug_ingredients(seqs)
         contra = self._run(Q_PAIR_CONTRA, seqs=seqs)
+        caution = self._run(Q_PAIR_LABEL, seqs=seqs)
 
         # 문제 성분 표시
         issues: dict[str, set] = {}
         for e in contra:
             for c in (e["a_code"], e["b_code"]):
                 issues.setdefault(c, set()).add("contraindication")
+        for e in caution:
+            for c in (e["a_code"], e["b_code"]):
+                issues.setdefault(c, set()).add("caution")
         dup_links = []                                  # (code_x, code_y) 코드가 다른 중복
         for i, sa in enumerate(seqs):
             for sb in seqs[i + 1:]:
@@ -456,6 +496,11 @@ class DrugGraph:
             edges.append({"source": f"ingr:{e['a_code']}", "target": f"ingr:{e['b_code']}",
                           "type": "CONTRAINDICATED_WITH", "label": e["reason"] or "병용금기",
                           "conditions": e["conditions"] or [], "highlight": True})
+        for e in caution:
+            edges.append({"source": f"ingr:{e['a_code']}", "target": f"ingr:{e['b_code']}",
+                          "type": "INTERACTS_CAUTION", "label": ", ".join((e["effects"] or [])[:2]) or "병용 주의",
+                          "message": e["reason"], "severity": e["severity"], "reviewed": e["reviewed"],
+                          "source": e["source"], "highlight": True})
         for x, y in dict.fromkeys(dup_links):
             edges.append({"source": f"ingr:{x}", "target": f"ingr:{y}", "type": "DUPLICATE_INGREDIENT",
                           "label": "같은 성분", "highlight": True})
@@ -468,8 +513,8 @@ class DrugGraph:
         verdict: NOT_FOUND > BAN > UNKNOWN > CAUTION > OK
           BAN       병용금기, 해당하는 임부·소아 금기
           UNKNOWN   후보약 성분 정보 없음 → 추천 제외 또는 약사 확인 안내
-          CAUTION   성분 중복, 효능군 중복, 노인주의, 나이를 몰라 판단 불가, 복용약 성분 미확인
-          OK        식약처 DUR 기준 금기·주의 없음 (안전 보장 아님)
+          CAUTION   성분 중복, 효능군 중복, 허가정보 병용 주의, 노인주의, 나이를 몰라 판단 불가, 복용약 성분 미확인
+          OK        식약처 DUR·허가정보 기준 금기·주의 없음 (안전 보장 아님)
         current_warnings: 복용 중인 약끼리의 병용금기·성분 중복 (후보약 판정과 별개, notes에도 안내 문구)
         """
         status = self.check_status(candidate)
@@ -508,7 +553,8 @@ class DrugGraph:
 
         result["current_warnings"] = self.check_current(current)
         for w in result["current_warnings"]:
-            what = "병용금기" if w["type"] == "current_contraindication" else "성분 중복"
+            what = {"current_contraindication": "병용금기",
+                    "current_label_caution": "함께 복용 시 주의가 필요한 조합"}.get(w["type"], "성분 중복")
             result["notes"].append(f"지금 복용 중인 '{w['drug_a']}'와(과) '{w['drug_b']}'은(는) {what}입니다"
                                    f" ({w['ingredient_a']}{'' if w['ingredient_a'] == w['ingredient_b'] else ' + ' + w['ingredient_b']})."
                                    " 후보약과 별개로 약사·의사와 확인하세요.")

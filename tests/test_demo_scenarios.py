@@ -45,10 +45,15 @@ class DemoScenarioTests(unittest.TestCase):
 
     def test_b_personalized_drug_check(self):
         (low, src_low, _, _), = self.chat(["저는 30대 성인이고 현재 복용 중인 약이나 기저질환은 없습니다. 두통이 있는데 이부프로펜을 먹어도 될까요?"])
-        (high, src_high, trace, _), (inter, _, _, _) = self.chat([
-            "저는 70대이고 현재 와파린을 복용하고 있습니다. 두통이 있는데 이부프로펜을 먹어도 될까요?",
-            "와파린과 이부프로펜 사이에 어떤 약물 상호작용이 있는지 보여주세요.",
-        ])
+        # 시연 환경처럼 Neo4j(DUR + 허가정보 병용 주의)가 연결된 상태
+        from agents.loader import load_drugs
+        from tests.test_label_interactions import FakeNeo4j
+        fake = FakeNeo4j(load_drugs(load_config().data_dir / "drugs.json"))
+        with patch("agents.integrations.factory.create_graph_client", lambda cfg: fake):
+            (high, src_high, trace, _), (inter, _, _, _) = self.chat([
+                "저는 70대이고 현재 와파린을 복용하고 있습니다. 두통이 있는데 이부프로펜을 먹어도 될까요?",
+                "와파린과 이부프로펜 사이에 어떤 약물 상호작용이 있는지 보여주세요.",
+            ])
         self.assertEqual(src_low["drug_check"]["risk_level"], "low")
         self.assertIn("품목기준코드", low)
         self.assertEqual(src_high["drug_check"]["risk_level"], "high")

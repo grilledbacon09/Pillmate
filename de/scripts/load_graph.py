@@ -62,6 +62,63 @@ TYPE_TO_GROUP = {
 # ─────────────────────────────────────
 # S3 로드
 # ─────────────────────────────────────
+LABEL_PREFIX = "silver/label_interactions/"
+LABEL_SOURCE = "식약처 의약품 제품 허가정보 사용상의 주의사항"
+LABEL_SOURCE_URL = "https://www.data.go.kr/data/15095677/openapi.do"
+
+
+def label_caution_rows() -> list[dict]:
+    """silver/label_interactions (etl_label_interaction.py --upload 결과) → INTERACTS_CAUTION 간선 행
+    - _manifest.json에 적힌 batch만 읽음 (중간에 끊긴 업로드·이전 실행의 남은 파일 제외)
+    - 방향(이부프로펜 문서 기준 / 와파린 문서 기준)과 관계(caution/contra)를 성분 쌍 하나로 합침
+    - DUR 병용금기 간선이 이미 있는 쌍은 적재 쿼리에서 제외 (DUR이 우선)"""
+    manifests = [k for k in list_keys(LABEL_PREFIX) if k.endswith("/_manifest.json")]
+    if not manifests:
+        logger.warning(f"  {LABEL_PREFIX}: _manifest.json 없음 → INTERACTS_CAUTION 건너뜀 "
+                       f"(etl_label_interaction.py --upload 를 끝까지 실행했는지 확인)")
+        return []
+    by_date = {m.group(1): k for k in manifests if (m := DATE_RE.search(k[len(LABEL_PREFIX) - 1:]))}
+    rd = os.getenv("RUN_DATE")
+    date = rd if rd in by_date else sorted(by_date)[-1]
+    manifest = download_json(by_date[date]) or {}
+    folder = by_date[date].rsplit("/", 1)[0]
+    docs = []
+    for name in manifest.get("batches", []):
+        docs.extend((download_json(f"{folder}/{name}") or {}).get("items", []))
+    if len(docs) != manifest.get("count", len(docs)):
+        logger.warning(f"  label_interactions 건수 불일치: manifest {manifest.get('count')} / 읽음 {len(docs)}")
+    logger.info(f"  {LABEL_PREFIX} ({date}, {manifest.get('rule_version')}): {len(docs):,}건")
+
+    sev_rank = {"moderate": 1, "high": 2}
+    pairs: dict[tuple, dict] = {}
+    for d in docs:
+        m = d.get("metadata", {})
+        a, b = m.get("subject_code"), m.get("partner_code")
+        if not a or not b or a == b or m.get("candidate") is False:
+            continue
+        lo, hi = sorted([a, b])
+        e = pairs.setdefault((lo, hi), {"lo": lo, "hi": hi, "relations": set(), "severity": "moderate",
+                                        "support": 0, "reviewed": False, "effects": [], "evidence": [],
+                                        "evidence_from": [], "item_seqs": [], "rule_version": m.get("rule_version")})
+        e["relations"].add(m.get("relation") or "caution")
+        if sev_rank.get(m.get("severity"), 0) > sev_rank[e["severity"]]:
+            e["severity"] = m["severity"]
+        e["support"] = max(e["support"], int(m.get("support") or 0))
+        e["reviewed"] = e["reviewed"] or m.get("reviewed") == "O"
+        for x in (m.get("effects") or "").split(", "):
+            if x and x not in e["effects"]:
+                e["effects"].append(x)
+        if m.get("evidence") and len(e["evidence"]) < 2:
+            e["evidence"].append(m["evidence"])
+            e["evidence_from"].append(m.get("subject") or a)       # 어느 성분의 허가 문서 문장인지
+        for seq in m.get("item_seqs") or []:
+            if seq not in e["item_seqs"] and len(e["item_seqs"]) < 20:
+                e["item_seqs"].append(seq)
+    rows = [{**e, "relations": sorted(e["relations"]), "effects": e["effects"][:6]} for e in pairs.values()]
+    logger.info(f"  INTERACTS_CAUTION 후보 성분 쌍 {len(rows):,}개 (검수 O {sum(r['reviewed'] for r in rows):,}개)")
+    return rows
+
+
 def latest_items(prefix: str) -> list[dict]:
     """prefix 아래 날짜 폴더 중 가장 최신 것만 읽기 (ETL 재실행으로 날짜 폴더가 여러 개여도 안전)"""
     keys = [k for k in list_keys(prefix) if k.endswith(".json")]
@@ -404,7 +461,30 @@ Q["product_flags"] = """
         SET f.ingr_codes = r.ingr_codes, f.source = '식약처 DUR 품목정보',
             f.source_url = 'https://www.data.go.kr/data/15059486/openapi.do'"""
 
-LOAD_ORDER = ["ingredients", "drugs", "contains", "pairs", "restrictions", "effects", "product_flags"]
+# 허가정보 '병용 주의' (DUR 병용금기에 없는 상호작용). DUR 간선이 있는 쌍은 만들지 않음 (DUR이 우선)
+Q["label_caution"] = f"""
+        UNWIND $rows AS r
+        MATCH (a:Ingredient {{code: r.lo}})
+        MATCH (b:Ingredient {{code: r.hi}})
+        WHERE NOT (a)-[:CONTRAINDICATED_WITH]-(b)
+        MERGE (a)-[e:INTERACTS_CAUTION]->(b)
+        SET e.level = 'caution', e.severity = r.severity, e.relations = r.relations, e.effects = r.effects,
+            e.evidence = r.evidence, e.evidence_from = r.evidence_from, e.support = r.support,
+            e.reviewed = r.reviewed, e.item_seqs = r.item_seqs, e.rule_version = r.rule_version,
+            e.source = '{LABEL_SOURCE}', e.source_url = '{LABEL_SOURCE_URL}'"""
+
+LOAD_ORDER = ["ingredients", "drugs", "contains", "pairs", "restrictions", "effects", "product_flags", "label_caution"]
+
+
+def clear_label_caution(session):
+    """INTERACTS_CAUTION은 파생 데이터 → 매번 지우고 다시 만듦 (규칙·검수가 바뀌면 빠진 쌍이 남지 않게)"""
+    total = 0
+    while True:
+        c = session.run("MATCH ()-[e:INTERACTS_CAUTION]->() WITH e LIMIT 10000 DELETE e RETURN count(*) AS c").single()["c"]
+        total += c
+        if c == 0:
+            break
+    logger.info(f"  기존 INTERACTS_CAUTION {total:,}개 삭제")
 
 
 def reset(session):
@@ -445,6 +525,11 @@ def verify(session):
         MATCH (a:Ingredient {name_kor:'이트라코나졸'})-[e:CONTRAINDICATED_WITH]-(b:Ingredient {name_kor:'심바스타틴'})
         RETURN e.latest_reason AS reason, e.conditions AS cond""").single()
     logger.info(f"  샘플 이트라코나졸–심바스타틴: {dict(sample) if sample else '없음 ⚠️'}")
+    sample = session.run("""
+        MATCH (a:Ingredient)-[e:INTERACTS_CAUTION]-(b:Ingredient)
+        WHERE a.name_kor = '이부프로펜' AND b.name_kor STARTS WITH '와파린'
+        RETURN e.severity AS severity, e.support AS support, e.reviewed AS reviewed, e.evidence[0] AS evidence""").single()
+    logger.info(f"  샘플 이부프로펜–와파린(병용 주의): {dict(sample) if sample else '없음 (label_interactions 적재 확인)'}")
     logger.info("─" * 60)
 
 
@@ -454,12 +539,52 @@ def main():
     parser.add_argument("--local", action="store_true",
                         help="로컬 Docker Neo4j(bolt://localhost:7687)에 적재 (.env의 AuraDB 대신). "
                              "비밀번호는 NEO4J_LOCAL_PASSWORD, 없으면 neo4j111")
+    parser.add_argument("--only-label", action="store_true",
+                        help="허가정보 병용 주의(INTERACTS_CAUTION)만 지우고 다시 적재 (나머지 그래프는 그대로)")
+    parser.add_argument("--skip-label", action="store_true", help="INTERACTS_CAUTION 적재 안 함")
     args = parser.parse_args()
 
     logger.info("=" * 50)
     logger.info("[GRAPH 1] Silver → Neo4j 적재 시작")
     logger.info("=" * 50)
 
+    if args.only_label:
+        logger.info("① Silver 로드 (label_interactions만)")
+        rows = {"label_caution": label_caution_rows()}
+    else:
+        rows = load_all_rows(skip_label=args.skip_label)
+
+    logger.info("③ Neo4j 적재")
+    if args.local:
+        uri, user, pw = (os.getenv("NEO4J_LOCAL_URI", "bolt://localhost:7687"), "neo4j",
+                         os.getenv("NEO4J_LOCAL_PASSWORD", "neo4j111"))
+    else:
+        uri, user, pw = (os.getenv("NEO4J_URI", "bolt://localhost:7687"), os.getenv("NEO4J_USER", "neo4j"),
+                         os.getenv("NEO4J_PASSWORD", "password1234"))
+    logger.info(f"   대상: {uri}")
+    driver = GraphDatabase.driver(uri, auth=(user, pw))
+    try:
+        with driver.session() as s:
+            if args.reset and not args.only_label:
+                reset(s)
+            for c in CONSTRAINTS:
+                s.run(c).consume()
+            if not args.only_label:
+                s.run("UNWIND $rows AS r MERGE (g:PatientGroup {code: r.code}) SET g.name = r.name",
+                      rows=PATIENT_GROUPS).consume()
+            for name in LOAD_ORDER:
+                if name not in rows:
+                    continue
+                if name == "label_caution":
+                    clear_label_caution(s)
+                write(s, name, rows[name])
+            verify(s)
+    finally:
+        driver.close()
+    logger.info(f"🎉 적재 완료 → {uri}" + (" (Browser: http://localhost:7474)" if "localhost" in uri else " (Aura 콘솔 Query 화면)"))
+
+
+def load_all_rows(skip_label: bool = False) -> dict:
     logger.info("① Silver 로드")
     dur_types = ["combination_ban", "pregnancy_ban", "age_specific_ban", "elderly_caution",
                  "dose_caution", "dosing_period_caution", "effect_duplicate"]
@@ -486,29 +611,9 @@ def main():
     if amb:
         logger.warning(f"  원료코드 {amb}종이 여러 D코드에 매핑됨 → 모두 연결 (안전 측 처리)")
 
-    logger.info("③ Neo4j 적재")
-    if args.local:
-        uri, user, pw = (os.getenv("NEO4J_LOCAL_URI", "bolt://localhost:7687"), "neo4j",
-                         os.getenv("NEO4J_LOCAL_PASSWORD", "neo4j111"))
-    else:
-        uri, user, pw = (os.getenv("NEO4J_URI", "bolt://localhost:7687"), os.getenv("NEO4J_USER", "neo4j"),
-                         os.getenv("NEO4J_PASSWORD", "password1234"))
-    logger.info(f"   대상: {uri}")
-    driver = GraphDatabase.driver(uri, auth=(user, pw))
-    try:
-        with driver.session() as s:
-            if args.reset:
-                reset(s)
-            for c in CONSTRAINTS:
-                s.run(c).consume()
-            s.run("UNWIND $rows AS r MERGE (g:PatientGroup {code: r.code}) SET g.name = r.name",
-                  rows=PATIENT_GROUPS).consume()
-            for name in LOAD_ORDER:
-                write(s, name, rows[name])
-            verify(s)
-    finally:
-        driver.close()
-    logger.info(f"🎉 적재 완료 → {uri}" + (" (Browser: http://localhost:7474)" if "localhost" in uri else " (Aura 콘솔 Query 화면)"))
+    if not skip_label:
+        rows["label_caution"] = label_caution_rows()
+    return rows
 
 
 if __name__ == "__main__":

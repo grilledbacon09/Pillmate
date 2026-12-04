@@ -56,13 +56,13 @@ from agents.slot_extractor import (
 from agents.symptom_utils import dedupe_symptoms_for_chat
 from agents.service_router import ServiceIntent, build_drug_lexicon, extract_age, route_message
 from agents.service_agents import (
-    curated_interactions,
     handle_drug_check,
     handle_emergency,
     handle_emergency_followup,
     handle_graph,
     handle_pharmacy,
     handle_schedule,
+    make_graph_pair_checker,
 )
 import os
 
@@ -460,7 +460,7 @@ class ConversationalAgent:
         elif route.intent == ServiceIntent.SCHEDULE:
             result = handle_schedule(
                 text, route, st, list(ui.current_drug_names), lexicon,
-                interaction_checker=curated_interactions,
+                interaction_checker=make_graph_pair_checker(self.config),
             )
         elif route.intent in {ServiceIntent.INTERACTION, ServiceIntent.DRUG_CHECK}:
             age = extract_age(text)
