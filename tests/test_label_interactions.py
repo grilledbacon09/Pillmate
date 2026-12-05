@@ -26,6 +26,7 @@ MTX_SEQ = "199900002"
 NAMES = {WARFARIN_SEQ: ("쿠파린정2밀리그램(와파린나트륨)", "와파린나트륨"),
          MTX_SEQ: ("유한메토트렉세이트정", "메토트렉세이트")}
 LABEL_SRC = "식약처 의약품 제품 허가정보 사용상의 주의사항"
+APAP_DOC_SEQ = "200000001"
 
 
 class FakeNeo4j(MockGraphClient):
@@ -46,9 +47,21 @@ class FakeNeo4j(MockGraphClient):
         d = self._catalog.get(seq)
         return bool(d and "이부프로펜" in d.name_ko)
 
+    def _is_apap(self, seq):
+        d = self._catalog.get(seq)
+        return bool(d and "아세트아미노펜" in d.name_ko and "이부프로펜" not in d.name_ko)
+
     def check_interactions(self, current, candidate, *, all_duplicates=False):
         out = []
         for cur in current:
+            if WARFARIN_SEQ == cur and self._is_apap(candidate):     # 복합제 문서 근거, 표를 펼친 문장 그대로
+                out.append({"type": "label_caution", "level": "caution", "severity": "moderate", "reviewed": False,
+                            "effects": ["출혈"], "current_seq": cur, "current_ingredient": "와파린나트륨",
+                            "candidate_ingredient": "아세트아미노펜",
+                            "message": "와파린 * 임상적 영향: 이 약과 와파린 유사약물을 병용할 경우에는 INR 증가 보고가 있으므로, "
+                                       "프로트롬빈 시간을 정기적으로 평가하도록 한다.",
+                            "evidence_seq": APAP_DOC_SEQ, "evidence_product": "울트라셋정",
+                            "source": LABEL_SRC, "source_url": None})
             pair = {cur, candidate}
             ibu = next((s for s in pair if self._is_ibu(s)), None)
             if not ibu:
@@ -113,6 +126,17 @@ class GraphBackedDrugCheckTests(_Base, unittest.TestCase):
         self.assertIn("노인", res.message)                                 # DUR 노인주의 (하드코딩 65세 문장 아님)
         self.assertNotIn("고령자(65세 이상)는 소염진통제", res.message)
         self.assertEqual([c["item_seq"] for c in dc["cited_products"]][0], WARFARIN_SEQ)
+
+    def test_warfarin_acetaminophen_moderate_with_document_source(self):
+        res = self.check("와파린 먹는데 아세트아미노펜 먹어도 돼?")
+        dc = res.data_sources["drug_check"]
+        self.assertEqual(dc["risk_level"], "moderate")                    # INR 모니터링 수준 → 높음 아님
+        self.assertIn("이 약과 와파린 유사약물", res.message)
+        self.assertNotIn("* 임상적 영향", res.message)                   # 표 머리 제거
+        self.assertIn(f"울트라셋정 사용상의 주의사항 (품목기준코드 {APAP_DOC_SEQ}", res.message)   # 근거 문서 출처
+        self.assertIn("와파린을 복용 중이라면 아세트아미노펜을 함께 먹기 전에 의사·약사에게 알리고", res.message)
+        self.assertNotIn("특별한 상호작용이나 금기는 확인되지 않았습니다", res.message)
+        self.assertNotIn("복용 금지 대상", res.message)
 
     def test_dur_ban_methotrexate(self):
         res = self.check("메토트렉세이트를 복용하고 있어요. 이부프로펜 먹어도 될까요?")

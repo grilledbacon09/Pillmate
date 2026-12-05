@@ -43,6 +43,27 @@ def _sentence_with(text: str, keywords: str, limit: int = 170) -> Optional[str]:
     return None
 
 
+def _window(text: str, keywords: str, width: int = 120) -> str:
+    """긴 문장은 앞에서 자르지 않고 찾은 단어 주변을 보여줌 (목록 끝에 있는 '와파린'이 잘려 나가지 않게)"""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    if len(text) <= width:
+        return text
+    m = re.search(keywords, text)
+    lo = 0 if not m else max(0, min(m.start() - width // 3, len(text) - width))
+    return ("…" if lo else "") + text[lo: lo + width].strip() + ("…" if lo + width < len(text) else "")
+
+
+_TABLE_HEAD_RE = re.compile(r"^[^.:*]{1,30}?\s*\*\s*[^.:*]{1,15}:\s*")
+_TABLE_MARK_RE = re.compile(r"\s*\*\s*[^.:*]{1,15}:\s*")
+
+
+def _tidy(text: str) -> str:
+    """그래프 근거 문장 정리: 표를 펼친 '와파린 * 임상적 영향: ' 머리·칸 표시와 앞 번호 제거"""
+    t = re.sub(r"\s+", " ", text or "").strip()
+    t = _TABLE_MARK_RE.sub(" ", _TABLE_HEAD_RE.sub("", t))
+    return re.sub(r"^(?:[-·•]|\(?\d{1,2}\)|[①-⑳])\s*", "", t).strip()
+
+
 @dataclass
 class ServiceResult:
     message: str
@@ -801,14 +822,19 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
     if products:
         p = products[0]
         full = (p.warnings or "") + " " + " ".join(c.text for c in (p.child_chunks or []))
-        wanted = [("출혈 관련", r"출혈경향|혈액응고|지혈|위장출혈")]
+        # 복용 중인 약을 직접 언급한 문장이 가장 관련 있음 (예: 아세트아미노펜 문서의 '와파린 …')
+        wanted = [(f"{c} 관련", re.escape(c)) for c in current if c and c != main]
+        wanted.append(("출혈 관련", r"출혈경향|혈액응고|지혈|위장출혈"))
         if age and age >= 65:
             wanted.append(("고령자", r"고령자|65세|노인"))
-        wanted.append(("복용 금지 대상", r"복용하지\s*마십시오"))
+        wanted.append(("복용 금지", r"복용하지\s*마십시오"))
         for label, kw in wanted:
-            s = _sentence_with(full, kw)
-            if s and all(s != e["text"] for e in evid):
-                evid.append({"label": label, "text": s, "item_seq": p.drug_id, "product": p.name_ko})
+            s = _sentence_with(full, kw, limit=10_000)
+            if not s or any(s == e["text"] for e in evid):
+                continue
+            if label == "복용 금지" and re.search(r"최대\s*용량|초과", s):
+                label = "용량 제한"
+            evid.append({"label": label, "text": s, "kw": kw, "item_seq": p.drug_id, "product": p.name_ko})
     trace.add_step(step_id="reranker", agent="Reranker", status="success" if evid else "warning",
                    summary=f"질의 관련 근거 문장 {len(evid)}개 선별",
                    evidence=[{"label": e["label"], "snippet": e["text"][:150], "item_seq": e["item_seq"]} for e in evid])
@@ -830,7 +856,11 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
         level = f.get("level", "caution")
         findings.append({"pair": [f.get("current_ingredient") or f.get("current_drug", "?"), main], "level": level,
                          "severity": "high" if level == "ban" else (f.get("severity") or "moderate"),
-                         "message": _balanced(f.get("message", "")), "source": f.get("source") or "Neo4j", "type": f.get("type"),
+                         "message": _balanced(_tidy(f.get("message", ""))), "type": f.get("type"),
+                         "source": (f"식약처 허가정보 사용상의 주의사항 — {f['evidence_product']}"
+                                    if f.get("type") == "label_caution" and f.get("evidence_product")
+                                    else f.get("source") or "Neo4j"),
+                         "evidence_seq": f.get("evidence_seq"), "evidence_product": f.get("evidence_product"),
                          "effects": f.get("effects") or [], "reviewed": f.get("reviewed")})
     neo4j_ban = any(f.get("type") == "contraindication" for f in gfind)
     for h in dur:
@@ -928,6 +958,9 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
         if risk == "moderate":
             for f in findings:
                 lines.append(f"- 주의: {f['message']} (출처: {f['source']})")
+            if current and any(f.get("type") == "label_caution" for f in findings):
+                lines.append(f"- {_josa(', '.join(current), '을를')} 복용 중이라면 {_josa(main, '을를')} 함께 먹기 전에 "
+                             "의사·약사에게 알리고 상의하세요.")
             for r in restrictions:
                 lines.append(f"- {r['group']}: {r['message']} (출처: {r['source']})")
         if products:
@@ -939,8 +972,7 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
         lines.append("")
         lines.append("**관련 주의사항 (의약품 허가정보)**")
         for e in evid[:3]:
-            t = e['text'] if len(e['text']) <= 120 else e['text'][:119] + "…"
-            lines.append(f"- {e['label']}: {t}")
+            lines.append(f"- {e['label']}: {_window(e['text'], e['kw'])}")
     lines.append("")
     # 출처/그래프 전달용 제품: 약물마다 대표 제품 1개 (복용약은 Neo4j 매핑, 대상 약은 카탈로그 1순위)
     cited_products = [{"item_seq": c["item_seq"], "name": c["name"], "role": "current"} for c in current_products]
@@ -952,7 +984,10 @@ def handle_drug_check(text: str, route: RouteDecision, user_input, drugs: List[A
         src.append(f"{', '.join(unresolved)}: 품목기준코드 미확인(Neo4j 매핑 실패)")
     if gstatus == "success":
         src.append("Neo4j 약물 상호작용 그래프 (식약처 DUR·허가정보)")
-    if any(f.get("type") == "label_caution" for f in findings):
+    label_docs = {(f.get("evidence_seq"), f.get("evidence_product")) for f in findings if f.get("type") == "label_caution"}
+    for seq, name in sorted(d for d in label_docs if d[0] and d[1]):
+        src.append(f"{name} 사용상의 주의사항 (품목기준코드 {seq}, 병용 주의 근거 문장)")
+    if any(not (seq and name) for seq, name in label_docs):
         src.append("식약처 의약품 허가정보 사용상의 주의사항 (병용 주의)")
     lines.append("**출처**: " + ("; ".join(src) if src else "검색된 의약품 정보 없음"))
     lines.append("")

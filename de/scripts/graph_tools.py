@@ -179,6 +179,7 @@ RETURN DISTINCT 'label_caution' AS type,
        ki.code AS candidate_code, ki.name_kor AS candidate_ingredient,
        e.evidence[0] AS reason, e.evidence AS reasons, e.effects AS effects, e.severity AS severity,
        e.reviewed AS reviewed, e.support AS support, e.evidence_from AS evidence_from,
+       coalesce(e.evidence_seq, [])[0] AS evidence_seq,
        e.source AS source, e.source_url AS source_url
 """
 
@@ -333,7 +334,14 @@ class DrugGraph:
                              "reason": None, "reasons": None, "conditions": None,
                              "source": "성분 비교 (식약처 허가정보 주성분)", "source_url": None})
 
-        rows.extend(self._run(Q_LABEL_CAUTION, current=current, candidate=candidate))
+        label_rows = self._run(Q_LABEL_CAUTION, current=current, candidate=candidate)
+        # 근거 문장이 나온 제품 이름 (출처를 '허가정보'가 아니라 실제 문서로 표시)
+        ev_seqs = sorted({r["evidence_seq"] for r in label_rows if r.get("evidence_seq")})
+        ev_docs = self._drug_ingredients(ev_seqs) if ev_seqs else {}
+        for r in label_rows:
+            doc = ev_docs.get(r.get("evidence_seq") or "")
+            r["evidence_product"] = doc["name"] if doc else None
+        rows.extend(label_rows)
         for r in self._run(Q_EFFECT_DUP, current=current, candidate=candidate):
             # 같은 성분이라 이미 '성분 중복'으로 잡힌 건 효능군 중복으로 다시 넣지 않음
             if (r["current_seq"], canon_ingredient(r["candidate_ingredient"])) in dup_names \
