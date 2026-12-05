@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+from agents.evidence_text import tidy_evidence, window
 from agents.reasoning_trace import ReasoningTraceCollector
 from agents.service_router import (
     EmergencySignal,
@@ -44,24 +45,11 @@ def _sentence_with(text: str, keywords: str, limit: int = 170) -> Optional[str]:
 
 
 def _window(text: str, keywords: str, width: int = 120) -> str:
-    """긴 문장은 앞에서 자르지 않고 찾은 단어 주변을 보여줌 (목록 끝에 있는 '와파린'이 잘려 나가지 않게)"""
-    text = re.sub(r"\s+", " ", text or "").strip()
-    if len(text) <= width:
-        return text
-    m = re.search(keywords, text)
-    lo = 0 if not m else max(0, min(m.start() - width // 3, len(text) - width))
-    return ("…" if lo else "") + text[lo: lo + width].strip() + ("…" if lo + width < len(text) else "")
-
-
-_TABLE_HEAD_RE = re.compile(r"^[^.:*]{1,30}?\s*\*\s*[^.:*]{1,15}:\s*")
-_TABLE_MARK_RE = re.compile(r"\s*\*\s*[^.:*]{1,15}:\s*")
+    return window(text, keywords, width)
 
 
 def _tidy(text: str) -> str:
-    """그래프 근거 문장 정리: 표를 펼친 '와파린 * 임상적 영향: ' 머리·칸 표시와 앞 번호 제거"""
-    t = re.sub(r"\s+", " ", text or "").strip()
-    t = _TABLE_MARK_RE.sub(" ", _TABLE_HEAD_RE.sub("", t))
-    return re.sub(r"^(?:[-·•]|\(?\d{1,2}\)|[①-⑳])\s*", "", t).strip()
+    return tidy_evidence(text)
 
 
 @dataclass

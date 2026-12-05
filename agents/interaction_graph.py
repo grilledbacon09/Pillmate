@@ -8,6 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from agents.evidence_text import tidy_evidence
 from agents.integrations.graph_client import DrugGraphClient
 from agents.integrations.mapping import (
     item_seq_from_drug_id,
@@ -81,7 +82,7 @@ def _finding_relation_key(f: dict) -> Tuple[str, str, str]:
 
 def _evidence_item_from_finding(f: dict) -> Dict[str, Any]:
     return {
-        "message": f.get("message") or "",
+        "message": tidy_evidence(f.get("message") or ""),
         "evidence_source": f.get("source"),
         "source_url": f.get("source_url"),
     }
