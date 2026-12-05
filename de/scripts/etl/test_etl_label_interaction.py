@@ -11,7 +11,9 @@ DUR = {
 CODEMAP = [meta(src_code="M1", dur_code="D001", dur_name_kor="이부프로펜", src_name="이부프로펜"),
            meta(src_code="M2", dur_code="D002", dur_name_kor="메토트렉세이트", src_name="메토트렉세이트"),
            meta(src_code="M3", dur_code="D003", dur_name_kor="와파린나트륨", src_name="와파린나트륨"),
-           meta(src_code="M4", dur_code="D004", dur_name_kor="아세트아미노펜", src_name="아세트아미노펜")]
+           meta(src_code="M4", dur_code="D004", dur_name_kor="아세트아미노펜", src_name="아세트아미노펜"),
+           meta(src_code="M7", dur_code="D007", dur_name_kor="돔페리돈", src_name="돔페리돈"),
+           meta(src_code="M10", dur_code="D010", dur_name_kor="트라마돌염산염", src_name="트라마돌염산염")]
 OTC_IBU = ("1. 경고: 음주 2. 다음과 같은 사람은 이 약을 복용하지 말 것: 11) 임부 12) 항암요법으로 고용량 메토트렉세이트를 투여중인 환자 "
   "3. 이 약을 복용하는 동안 다음의 행위를 하지 말 것: 와파린 복용자는 음주 금지 "
   "4. 다음과 같은 사람은 이 약을 복용하기 전에 의사, 치과의사, 약사와 상의할 것: 1) 고령자 2) 다음의 약물을 복용하고 있는 사람: "
@@ -21,7 +23,10 @@ OTC_IBU = ("1. 경고: 음주 2. 다음과 같은 사람은 이 약을 복용하
 def prod(seq, name, otc, caution, active=True):
     return {"metadata": {"item_seq": seq, "name": name, "etc_otc": "일반의약품" if otc else "전문의약품", "is_otc": otc,
             "is_active": active, "is_finished_drug": True}, "sections": {"caution": caution}}
+COMBO_TRA = "5. 약물상호작용: 1) 트라마돌을 장기간 복용시 와파린과 다른 쿠마린제제의 항응고 효과가 증가될 수 있으며, 출혈의 위험도 증가될 수 있다."
 PRODUCTS = [
+ prod("C1", "복합정1", False, COMBO_TRA), prod("C2", "복합정2", False, COMBO_TRA), prod("C3", "복합정3", False, "1. 경고: 음주"),
+ *[prod(f"O{i}", f"일반복합정{i}", True, "1. 경고: 음주") for i in range(9)],   # 일반 복합제는 대부분 안 적음
  prod("P1", "A이부프로펜정", True, OTC_IBU), prod("P2", "B이부프로펜정", True, OTC_IBU),
  prod("P3", "C이부프로펜정", True, "1. 경고: 음주"),
  prod("P4", "감기약콜드", True, "4. 다음과 같은 사람은 이 약을 복용하기 전에 의사, 치과의사, 약사와 상의할 것: 7) 의사 또는 치과의사의 치료를 받고 있는 사람(당뇨약, 통풍약, 관절염약, 항응고제, 와파린 등 다른 약물을 투여 받고 있는 사람) 8) 고령자"),
@@ -36,6 +41,9 @@ INGR = [meta(item_seq=s, ingr_code=c, ingr_name_kor=n) for s, c, n in
   [("P1","M1","이부프로펜"),("P2","M1","이부프로펜"),("P3","M1","이부프로펜"),("P4","M4","아세트아미노펜"),("P4","M5","클로르페니라민말레산염"),
    ("P5","M4","아세트아미노펜"),("P6","M1","이부프로펜"),("P7","M1","이부프로펜"),
    ("P7x","M9","디곡신"),("P8","M1","이부프로펜"),("P8","M5","클로르페니라민말레산염"),
+   ("C1","M10","트라마돌염산염"),("C1","M7","돔페리돈"),("C2","M10","트라마돌염산염"),("C2","M7","돔페리돈"),
+   ("C3","M10","트라마돌염산염"),("C3","M7","돔페리돈"),
+   *[(f"O{i}", c, n) for i in range(9) for c, n in (("M10","트라마돌염산염"),("M7","돔페리돈"))],
    ("P9","M1","이부프로펜"),("P10","M1","이부프로펜"),("PX","M6","수산화마그네슘")]]
 def fake_latest(prefix):
     if prefix.startswith("silver/dur_ingredient/code_map"): return CODEMAP
@@ -144,3 +152,21 @@ def test_review_file_excludes_x_pairs(tmp_path):
 if __name__ == "__main__":
     import pytest
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_combo_counts_only_when_subject_is_named(tmp_path):
+    rows = run(tmp_path)
+    tra = rows[("트라마돌염산염", "와파린나트륨", "caution")]       # 단일제는 없지만 복합제 문장이 주어 성분을 직접 부름
+    # 전체 2/12(0.17)는 기준 미달이지만 전문 복합제 2/3로 candidate
+    assert (tra["support"], tra["combo_named"], tra["candidate"]) == ("0", "2/12", "True")
+    assert tra["evidence"].startswith("트라마돌을 장기간") and "C1" in tra["item_seqs"]
+    # '출혈의 위험도 증가'만으로는 높음 아님 (중증·위장관 출혈만 높음), 근거 문장이 나온 문서 기록
+    assert tra["severity"] == "moderate" and tra["evidence_seq"] in ("C1", "C2")
+    dom = rows[("돔페리돈", "와파린나트륨", "caution")]             # 같은 복합제지만 돔페리돈 이야기가 아님
+    assert (dom["combo_named"], dom["candidate"]) == ("0/12", "False")
+
+
+def test_tidy_evidence_strips_table_cells():
+    assert E.tidy_evidence("와파린 * 임상적 영향: 이 약과 와파린 병용 시 INR 증가 * 중재: 정기 평가") == \
+        "이 약과 와파린 병용 시 INR 증가 정기 평가"
+    assert E.tidy_evidence("5) 쿠마린계 항응혈제(와파린 등)") == "쿠마린계 항응혈제(와파린 등)"

@@ -51,7 +51,7 @@ from utils_s3 import silver_key, upload_json  # noqa: E402
 
 SOURCE = "식약처 의약품 제품 허가정보 사용상의 주의사항 (규칙 추출)"
 SOURCE_URL = "https://www.data.go.kr/data/15095677/openapi.do"
-RULE_VERSION = "label-rules-v2"
+RULE_VERSION = "label-rules-v4"
 
 # ─────────────────────────────────────
 # 1. 조항 / 항목 분리
@@ -122,7 +122,10 @@ INTERACTION_CUE = re.compile(
     r"|(혈중\s*)?농도[가를이]?\s*(증가|상승|감소|저하)"
 )
 TAKING_CUE = re.compile(r"(투여|복용|사용|치료)\s*(중|받고|하고)|병용")
-HIGH_CUE = re.compile(r"출혈|독성|중증|치명|사망|심각|투여하지\s*않|금기|위험이\s*높")
+# '출혈'만으로는 높음으로 보지 않음: 아세트아미노펜–와파린처럼 'INR 증가 보고, 정기 평가'인 문장까지 높음이 되므로
+# 중증·위장관 출혈처럼 정도가 적힌 경우만 높음
+HIGH_CUE = re.compile(r"독성|중증|중대한|치명|사망|심각|투여하지\s*않|금기|위험이\s*높|위험성이\s*높"
+                      r"|위장관?\S{0,3}\s*출혈|(?:심한|대량)\s*출혈")
 
 EFFECT_TAGS = [
     ("출혈", r"출혈|항응고\s*작용|INR|프로트롬빈"),
@@ -231,9 +234,22 @@ def sentences(item: str) -> list[str]:
     return [x.strip() for x in SENTENCE_SPLIT_RE.split(item) if x and x.strip()]
 
 
+TABLE_CELL_RE = re.compile(r"^[^.:*]{1,30}?\s*\*\s*[^.:*]{1,15}:\s*")      # 표를 펼친 '와파린 * 임상적 영향: ' 머리
+TABLE_MARK_RE = re.compile(r"\s*\*\s*[^.:*]{1,15}:\s*")                      # 문장 중간의 '* 중재: '
+
+
+def tidy_evidence(text: str) -> str:
+    """근거 문장 정리: 표 머리·별표 칸 표시·앞 번호를 걷어 읽히는 문장으로"""
+    t = re.sub(r"\s+", " ", text or "").strip()
+    t = TABLE_CELL_RE.sub("", t)
+    t = TABLE_MARK_RE.sub(" ", t)
+    t = re.sub(r"^(?:[-·•]|\(?\d{1,2}\)|[①-⑳])\s*", "", t)
+    return t.strip()
+
+
 def evidence_around(sentence: str, term: str, width: int = 250) -> str:
     """근거: 상대 약이 나오는 문장. 길면 약 이름 주변만"""
-    s = re.sub(r"\s+", " ", sentence)
+    s = tidy_evidence(sentence)
     if len(s) <= width:
         return s
     i = normalize_spelling(s).find(term)
@@ -273,6 +289,7 @@ def extract(products: list[dict], g: GraphData, index: dict[str, set], include_i
 
     pairs: dict[tuple, dict] = {}
     single_total: Counter = Counter()          # (주어 성분, 문서 구분)별 '주의사항이 있는 단일제' 수 (비율 분모)
+    combo_total: Counter = Counter()           # 주어 성분별 '주의사항이 있는 복합제' 수 (복합제 지지 비율 분모)
     unlinked: Counter = Counter()
     stats: Counter = Counter()
     term_cache: dict[str, dict] = {}
@@ -302,6 +319,9 @@ def extract(products: list[dict], g: GraphData, index: dict[str, set], include_i
         if single:
             for c in wanted:
                 single_total[(c, label)] += 1
+        else:
+            for c in wanted:
+                combo_total[(c, label)] += 1
         stats["처리 제품"] += 1
 
         for title, body in split_articles(caution):
@@ -320,6 +340,8 @@ def extract(products: list[dict], g: GraphData, index: dict[str, set], include_i
                 if item not in term_cache:
                     term_cache[item] = link_item(item, index)
                 found, negated = term_cache[item]
+                # 복합제에서 항목이 주어 성분을 직접 부르는지 (예: '아세트아미노펜을 장기간 복용시 와파린과…')
+                named = {c for cs, _ in found.values() for c in cs & subjects}
                 stats["부정문으로 제외한 언급"] += negated
                 linked = {t: (cs - subjects, ev) for t, (cs, ev) in found.items()}
                 linked = {t: v for t, v in linked.items() if v[0]}
@@ -337,23 +359,48 @@ def extract(products: list[dict], g: GraphData, index: dict[str, set], include_i
                         for partner in partner_codes:
                             key = (subj, partner, relation)
                             e = pairs.setdefault(key, {
-                                "single": set(), "single_by": defaultdict(set), "combo": set(), "terms": Counter(), "evidence": Counter(),
+                                "single": set(), "single_by": defaultdict(set), "combo": set(), "combo_named": set(),
+                                "combo_named_by": defaultdict(set), "named_effects": Counter(),
+                                "named_severity": "moderate", "evidence_seq": {},
+                                "named_evidence": Counter(), "terms": Counter(), "evidence": Counter(),
                                 "effects": Counter(), "severity": "moderate", "articles": Counter(),
                             })
                             (e["single"] if single else e["combo"]).add(seq)
                             if single:
                                 e["single_by"][label].add(seq)
+                            elif subj in named:
+                                # 복합제는 다른 성분 때문에 적힌 문장일 수 있어, 주어 성분 이름이 같은 항목에 있을 때만 근거로 셈
+                                e["combo_named"].add(seq)
+                                e["combo_named_by"][label].add(seq)
+                                e["named_effects"].update(effects)
+                                if severity == "high":
+                                    e["named_severity"] = "high"
+                                e["named_evidence"][evidence] += 1
                             e["terms"][term] += 1
                             e["evidence"][evidence] += 1
+                            e["evidence_seq"].setdefault(evidence, seq)     # 이 문장이 나온 문서 (출처 표시용)
                             e["effects"].update(effects)
                             e["articles"][kind] += 1
                             if severity == "high":
                                 e["severity"] = "high"
                 stats["추출 항목"] += 1
-    return pairs, single_total, unlinked, stats
+    return pairs, (single_total, combo_total), unlinked, stats
 
 
-def summarize(pairs, single_total, g: GraphData, min_support: int, min_ratio: float) -> list[dict]:
+def pick_evidence(*counters: Counter) -> str:
+    """가장 많이 나온 근거 문장. 약 이름만 있는 짧은 조각('와파린')보다 문장을 우선"""
+    for c in counters:
+        for ev, _ in c.most_common():
+            if len(ev) >= 20:
+                return ev
+    for c in counters:
+        if c:
+            return c.most_common(1)[0][0]
+    return ""
+
+
+def summarize(pairs, totals, g: GraphData, min_support: int, min_ratio: float) -> list[dict]:
+    single_total, combo_total = totals if isinstance(totals, tuple) else (totals, Counter())
     rows = []
     for (subj, partner, relation), e in pairs.items():
         total = single_total.get((subj, "otc"), 0) + single_total.get((subj, "rx"), 0)
@@ -367,22 +414,34 @@ def summarize(pairs, single_total, g: GraphData, min_support: int, min_ratio: fl
             sup = len(e["single_by"].get(label, ()))
             by[label] = (sup, t, sup / t if t else 0.0)
         cand = any(sup > 0 and sup >= min(min_support, t) and r >= min_ratio for sup, t, r in by.values())
+        # 단일제가 없거나 단일제 문서엔 없는 성분(아세트아미노펜–와파린 등): 주어 성분을 직접 부른 복합제 문장으로 판단
+        # 일반/전문 복합제도 따로 계산 (전문 복합제는 대부분 적고 일반 복합제는 대부분 안 적어, 합치면 비율이 묻힘)
+        named = len(e["combo_named"])
+        ct = combo_total.get((subj, "otc"), 0) + combo_total.get((subj, "rx"), 0)
+        combo_cand = named >= min_support and any(
+            (t := combo_total.get((subj, label), 0)) > 0
+            and len(e["combo_named_by"].get(label, ())) / t >= min_ratio
+            for label in ("otc", "rx"))
+        cand = cand or combo_cand
         lo, hi = sorted([subj, partner])
         name = lambda c: g.ingredients.get(c, {}).get("name_kor", "") or c  # noqa: E731
         rows.append({
             "subject_code": subj, "subject": name(subj),
             "partner_code": partner, "partner": name(partner),
-            "relation": relation, "severity": e["severity"],
-            "effects": ", ".join(k for k, _ in e["effects"].most_common(4)),
+            # 단일제 근거가 없으면 심각도·효과도 주어 성분을 부른 복합제 문장만으로 (다른 성분 문장의 '중증 출혈'이 옮겨붙지 않게)
+            "relation": relation, "severity": e["severity"] if support else e["named_severity"],
+            "effects": ", ".join(k for k, _ in (e["effects"] if support else e["named_effects"]).most_common(4)),
             "support": support, "total": total, "ratio": round(ratio, 3),
             "combo_support": len(e["combo"]),
+            "combo_named": f"{named}/{ct}",
             "candidate": cand,
             "otc": f"{by['otc'][0]}/{by['otc'][1]}", "rx": f"{by['rx'][0]}/{by['rx'][1]}",
             "in_dur_contra": (lo, hi) in g.pairs,
             "terms": ", ".join(k for k, _ in e["terms"].most_common(3)),
             "articles": ", ".join(f"{k}:{v}" for k, v in e["articles"].most_common()),
-            "evidence": e["evidence"].most_common(1)[0][0],
-            "item_seqs": sorted(e["single"] or e["combo"])[:20],
+            "evidence": (ev := pick_evidence(e["named_evidence"], e["evidence"]) if not support else pick_evidence(e["evidence"])),
+            "evidence_seq": e["evidence_seq"].get(ev, ""),
+            "item_seqs": sorted(e["single"] or e["combo_named"] or e["combo"])[:20],
             "review": "", "reviewed": "",
         })
     rows.sort(key=lambda r: (not r["candidate"], -r["support"], -r["combo_support"]))
@@ -393,7 +452,7 @@ def summarize(pairs, single_total, g: GraphData, min_support: int, min_ratio: fl
 # 5. 저장
 # ─────────────────────────────────────
 CSV_FIELDS = ["review", "reviewed", "candidate", "subject", "partner", "relation", "severity", "effects", "support", "total",
-              "ratio", "otc", "rx", "combo_support", "in_dur_contra", "terms", "articles", "evidence", "subject_code",
+              "ratio", "otc", "rx", "combo_support", "combo_named", "in_dur_contra", "terms", "articles", "evidence", "evidence_seq", "subject_code",
               "partner_code", "item_seqs"]
 
 

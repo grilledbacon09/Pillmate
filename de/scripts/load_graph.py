@@ -99,11 +99,12 @@ def label_caution_rows() -> list[dict]:
         lo, hi = sorted([a, b])
         e = pairs.setdefault((lo, hi), {"lo": lo, "hi": hi, "relations": set(), "severity": "moderate",
                                         "support": 0, "reviewed": False, "effects": [], "evidence": [],
-                                        "evidence_from": [], "item_seqs": [], "rule_version": m.get("rule_version")})
+                                        "evidence_from": [], "evidence_seq": [], "item_seqs": [], "rule_version": m.get("rule_version")})
         e["relations"].add(m.get("relation") or "caution")
         if sev_rank.get(m.get("severity"), 0) > sev_rank[e["severity"]]:
             e["severity"] = m["severity"]
-        e["support"] = max(e["support"], int(m.get("support") or 0))
+        named = int(str(m.get("combo_named") or "0").split("/")[0] or 0)    # 단일제 근거가 없으면 복합제 근거 수
+        e["support"] = max(e["support"], int(m.get("support") or 0) or named)
         e["reviewed"] = e["reviewed"] or m.get("reviewed") == "O"
         for x in (m.get("effects") or "").split(", "):
             if x and x not in e["effects"]:
@@ -111,6 +112,7 @@ def label_caution_rows() -> list[dict]:
         if m.get("evidence") and len(e["evidence"]) < 2:
             e["evidence"].append(m["evidence"])
             e["evidence_from"].append(m.get("subject") or a)       # 어느 성분의 허가 문서 문장인지
+            e["evidence_seq"].append(str(m.get("evidence_seq") or ""))   # 그 문장이 나온 제품 (출처 표시용)
         for seq in m.get("item_seqs") or []:
             if seq not in e["item_seqs"] and len(e["item_seqs"]) < 20:
                 e["item_seqs"].append(seq)
@@ -469,7 +471,7 @@ Q["label_caution"] = f"""
         WHERE NOT (a)-[:CONTRAINDICATED_WITH]-(b)
         MERGE (a)-[e:INTERACTS_CAUTION]->(b)
         SET e.level = 'caution', e.severity = r.severity, e.relations = r.relations, e.effects = r.effects,
-            e.evidence = r.evidence, e.evidence_from = r.evidence_from, e.support = r.support,
+            e.evidence = r.evidence, e.evidence_from = r.evidence_from, e.evidence_seq = r.evidence_seq, e.support = r.support,
             e.reviewed = r.reviewed, e.item_seqs = r.item_seqs, e.rule_version = r.rule_version,
             e.source = '{LABEL_SOURCE}', e.source_url = '{LABEL_SOURCE_URL}'"""
 
