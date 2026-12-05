@@ -170,3 +170,20 @@ def test_tidy_evidence_strips_table_cells():
     assert E.tidy_evidence("와파린 * 임상적 영향: 이 약과 와파린 병용 시 INR 증가 * 중재: 정기 평가") == \
         "이 약과 와파린 병용 시 INR 증가 정기 평가"
     assert E.tidy_evidence("5) 쿠마린계 항응혈제(와파린 등)") == "쿠마린계 항응혈제(와파린 등)"
+
+
+def test_negation_with_contrast_and_context_stop():
+    # 대사를 저해하지 않음 → 상호작용 아님
+    assert E.is_negated("이 약은 테오필린, 와르파린, 디곡신의 대사를 저해하지 않으며, 이 약의 대사는 영향을 받지 않는다.")
+    # 부정 뒤 반전되어 경고 → 상호작용
+    assert not E.is_negated("INR에 영향을 주지는 않았지만, 이 약과 와르파린의 병용은 출혈의 위험을 증가시킨다.")
+    assert not E.is_negated("유의한 출혈시간 지연이 관찰되지 않았으나, 개인에 따라 좀더 현저한 반응이 나타날 수 있다.")
+    assert "트롬빈" not in E.CONTEXT_STOP_RE.sub(" ", "aPTT 및 내인적 트롬빈 잠재성에의 영향은 가산적이었다.")
+
+
+def test_high_cue_bleeding_warnings():
+    for s in ["와르파린의 병용은 출혈의 위험을 증가시킨다.", "출혈을 조장할 수 있으므로 주의한다.",
+              "출혈이 발생할 위험이 증가할 수 있다.", "항응고제의 용량을 줄여야 하며"]:
+        assert E.HIGH_CUE.search(s), s
+    for s in ["그에 따른 출혈의 위험도 증가될 수 있다.", "INR 증가 보고가 있으므로 정기적으로 평가한다."]:
+        assert not E.HIGH_CUE.search(s), s

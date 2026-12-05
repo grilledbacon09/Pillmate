@@ -11,6 +11,12 @@ class TidyEvidenceTests(unittest.TestCase):
                           "중증의 위장관계 출혈의 위험이 높아질 수 있다.)"),
             "쿠마린계 항응혈제와 병용투여 시 그 작용을 증강시킬 수 있고, 중증의 위장관계 출혈의 위험이 높아질 수 있다.")
 
+    def test_heading_when_closing_paren_was_split_off(self):
+        self.assertEqual(
+            tidy_evidence("쿠마린계 항응혈제(와파린 등) (쿠마린계 항응혈제와 병용투여 시 그 작용을 증강시킬 수 있고, "
+                          "중증의 위장관계 출혈의 위험이 높아질 수 있다."),
+            "쿠마린계 항응혈제와 병용투여 시 그 작용을 증강시킬 수 있고, 중증의 위장관계 출혈의 위험이 높아질 수 있다.")
+
     def test_label_head_table_head_and_repeated_word(self):
         self.assertTrue(tidy_evidence("아스피린 : 이 약과 아스피린 사이에 약력학적 상호작용이 있을 수 있다.").startswith("이 약과"))
         self.assertTrue(tidy_evidence("와파린 * 임상적 영향: 이 약과 와파린 유사약물을 병용할 경우 INR 증가").startswith("이 약과"))

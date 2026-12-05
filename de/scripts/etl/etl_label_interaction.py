@@ -51,7 +51,7 @@ from utils_s3 import silver_key, upload_json  # noqa: E402
 
 SOURCE = "식약처 의약품 제품 허가정보 사용상의 주의사항 (규칙 추출)"
 SOURCE_URL = "https://www.data.go.kr/data/15095677/openapi.do"
-RULE_VERSION = "label-rules-v4"
+RULE_VERSION = "label-rules-v5"
 
 # ─────────────────────────────────────
 # 1. 조항 / 항목 분리
@@ -125,7 +125,10 @@ TAKING_CUE = re.compile(r"(투여|복용|사용|치료)\s*(중|받고|하고)|�
 # '출혈'만으로는 높음으로 보지 않음: 아세트아미노펜–와파린처럼 'INR 증가 보고, 정기 평가'인 문장까지 높음이 되므로
 # 중증·위장관 출혈처럼 정도가 적힌 경우만 높음
 HIGH_CUE = re.compile(r"독성|중증|중대한|치명|사망|심각|투여하지\s*않|금기|위험이\s*높|위험성이\s*높"
-                      r"|위장관?\S{0,3}\s*출혈|(?:심한|대량)\s*출혈")
+                      r"|위장관?\S{0,3}\s*출혈|(?:심한|대량)\s*출혈"
+                      # 출혈 위험을 직접 경고하는 표현. 아세트아미노펜의 출혈의 위험도 증가될 수는 보통으로 둠
+                      r"|출혈[의을이]?\s*(?:위험[을이]|위험성[을이]|조장|발생할\s*위험)|출혈을\s*(?:증가|증강)"
+                      r"|항응고제의?\s*용량을\s*(?:줄|감량)")
 
 EFFECT_TAGS = [
     ("출혈", r"출혈|항응고\s*작용|INR|프로트롬빈"),
@@ -218,12 +221,32 @@ def link_terms(text: str, index: dict[str, set]) -> dict[str, set]:
 # '…등과의 시험에서 임상적으로 유의한 약물상호작용은 발견되지 않았다' 처럼 상호작용이 '없다'고 확인된 약 목록
 NEGATION_RE = re.compile(
     r"상호\s*작용[은이을]?\s*(?:[가-힣]{0,6}\s*)?(?:없|발견되지\s*않|관찰되지\s*않|나타나지\s*않|보이지\s*않|밝혀진\s*바가?\s*없|확인되지\s*않)"
-    r"|영향을\s*(?:[가-힣]{0,4}\s*)?(?:주지|미치지|끼치지)\s*않"
+    r"|영향을\s*(?:[가-힣]{0,4}\s*)?(?:주지|미치지|끼치지|받지)(?:는|도)?\s*않"
+    r"|영향[은을]?\s*받지(?:는|도)?\s*않"
+    r"|저해(?:하지|시키지)(?:는|도)?\s*않"   # 대사를 저해하지 않으며
     r"|유의한\s*(?:변화|차이|영향)[가는이은]?\s*(?:없|관찰되지\s*않|나타나지\s*않)"
     r"|임상적으로\s*(?:유의하지|의미\s*있지|중요하지)\s*않"
     r"|(?:증가|감소|연장|변화|저하|상승)(?:시키지|하지)\s*않(?!도록|게|아야)"   # '…증가시키지 않았다' ('않도록' 지시문은 제외)
     r"|(?:확률|가능성)이\s*낮"                                       # '중요한 경쟁을 할 확률이 낮다'
 )
+# 부정 뒤에 반전되어 경고가 이어지면 (영향을 주지는 않았지만, … 출혈의 위험을 증가) 부정문으로 보지 않음
+CONTRAST_RE = re.compile(r"(?:지만|으나|었으나|았으나|그러나|하지만|반면)")
+RISK_AFTER_RE = re.compile(r"증가|위험|출혈|주의|모니터링|조절|감소|저하|나타날\s*수|현저|독성")
+# 성분 이름이지만 검사·기전 용어로 쓰인 경우 (내인적 트롬빈 잠재성, 트롬빈 시간, 직접 트롬빈 억제제)
+CONTEXT_STOP_RE = re.compile(r"(?:내인적\s*)?트롬빈\s*(?:잠재성|생성|시간|활성|억제|수용체|길항)")
+
+
+def is_negated(sent: str) -> bool:
+    last = None
+    for last in NEGATION_RE.finditer(sent):
+        pass
+    if not last:
+        return False
+    rest = sent[last.end():]
+    c = CONTRAST_RE.search(rest)
+    return not (c and RISK_AFTER_RE.search(rest[c.end():]))
+
+
 EXCLUDE_PAREN_RE = re.compile(r"\(([^()]{1,60}?)\s*제외\s*\)")       # '비스테로이드소염제(아세틸살리실산 제외)'
 LIST_START_RE = re.compile(r"^[:\-·•①-⑳]")                            # 앞 문장에 이어지는 목록
 PHARMACEUTICAL_RE = re.compile(r"배합\s*(?:주의|변화|금기)|약포지|변색")   # 조제(배합) 주의: 복용 상호작용 아님
@@ -265,9 +288,10 @@ def link_item(item: str, index: dict[str, set]) -> tuple[dict[str, tuple[set, st
     negated = 0
     prev_negated = False
     for sent in sentences(item):
-        is_neg = bool(NEGATION_RE.search(sent)) or (prev_negated and bool(LIST_START_RE.match(sent)))
+        is_neg = is_negated(sent) or (prev_negated and bool(LIST_START_RE.match(sent)))
         prev_negated = is_neg
-        terms = link_terms(EXCLUDE_PAREN_RE.sub(" ", sent), index)      # '(… 제외)' 안의 약은 상대에서 뺌
+        # '(… 제외)' 안의 약과 검사 용어로 쓰인 성분명('트롬빈 잠재성')은 상대에서 뺌
+        terms = link_terms(CONTEXT_STOP_RE.sub(" ", EXCLUDE_PAREN_RE.sub(" ", sent)), index)
         if not terms:
             continue
         if is_neg:
