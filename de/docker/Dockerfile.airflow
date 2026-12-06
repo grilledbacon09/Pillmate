@@ -1,0 +1,21 @@
+# ============================================================
+# drug-rag-de : Airflow 이미지
+#  - 수집·ETL·그래프 적재 스크립트가 쓰는 패키지를 이미지에 미리 설치
+#    (예전처럼 airflow-init에서 pip install 하면 웹서버·스케줄러 컨테이너에는 설치되지 않음)
+#  - 국가건강정보포털 크롤러(Selenium)용 Chromium + chromedriver 포함
+# 빌드: docker compose --env-file ../config/.env build
+# ============================================================
+FROM apache/airflow:2.9.1-python3.11
+
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends chromium chromium-driver \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+USER airflow
+COPY docker/requirements-airflow.txt /tmp/requirements-airflow.txt
+# Airflow와 버전이 충돌하지 않도록 공식 constraints 파일을 함께 사용
+RUN pip install --no-cache-dir \
+      "apache-airflow==2.9.1" \
+      -r /tmp/requirements-airflow.txt \
+      --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.9.1/constraints-3.11.txt"

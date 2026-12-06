@@ -39,3 +39,6 @@ airflow.cfg
 # 체크 스크립트 (개발용)
 scripts/ingestion/check_*.py
 scripts/ingestion/site_structure/
+
+# SSH 키 (Airflow 배포 DAG용 config/ec2.pem)
+*.pem

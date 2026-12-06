@@ -1,28 +1,42 @@
 version: '3.8'
 
 # ============================================================
-# drug-rag-de : Airflow + ETL Worker
-# 실행: docker-compose --env-file ../config/.env up -d
+# drug-rag-de : Airflow + 로컬 Neo4j (+ 로컬 PostgreSQL)
+# 최초 1회: docker compose --env-file ../config/.env build
+# 실행:     docker compose --env-file ../config/.env up -d
 # Airflow UI: http://localhost:8080 (admin / admin)
+# DAG:
+#   drug_rag_pipeline : 수집 → ETL → 품질 검사 → 로컬 그래프 검증 (수동 실행)
+#   drug_rag_publish  : (Colab 임베딩 후) AuraDB · 공용 벡터 서버 교체 (수동 실행)
 # ============================================================
 
 x-airflow-common: &airflow-common
-  image: apache/airflow:2.9.1-python3.11
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.airflow
+  image: drug-rag-airflow:2.9.1
+  # AWS 키, PUBLIC_API_KEY, NEO4J_* 등 config/.env 전체를 컨테이너 환경변수로 전달
+  env_file:
+    - ../config/.env
   environment:
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
-    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'   # 스케줄 없는 DAG라 켜 둬도 수동 실행할 때만 돎
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Seoul
+    AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Asia/Seoul
     AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth'
-    # AWS / API 키를 Airflow 컨테이너에 전달
-    AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-    AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-    AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION}
-    S3_BUCKET: ${S3_BUCKET}
-    PUBLIC_API_KEY: ${PUBLIC_API_KEY}
+    # 스크립트 위치 / 컨테이너 안에서 쓰는 값
+    SCRIPTS_DIR: /opt/airflow/scripts
+    PYTHONUNBUFFERED: '1'
+    NEO4J_LOCAL_URI: bolt://neo4j:7687                # load_graph.py --local → 아래 neo4j 서비스
+    CHROME_BIN: /usr/bin/chromium                     # 크롤러가 이미지에 설치된 Chromium 사용
+    CHROMEDRIVER_PATH: /usr/bin/chromedriver
+    EC2_SSH_KEY_PATH: /opt/airflow/secrets/ec2.pem    # 배포 DAG용 (config/ec2.pem)
   volumes:
     - ../dags:/opt/airflow/dags
     - ../scripts:/opt/airflow/scripts
+    - ../config:/opt/airflow/secrets:ro
     - airflow-logs:/opt/airflow/logs
   depends_on:
     postgres:
@@ -30,7 +44,7 @@ x-airflow-common: &airflow-common
 
 services:
 
-  # ── PostgreSQL (Airflow 메타DB) ──────────────────────────
+  # ── PostgreSQL (Airflow 메타DB + 로컬 벡터 DB 확인용) ────
   postgres:
     image: pgvector/pgvector:pg15
     container_name: drug_rag_postgres
@@ -39,7 +53,7 @@ services:
       POSTGRES_PASSWORD: airflow
       POSTGRES_DB: airflow
     ports:
-      - "5432:5432"    # ← 추가
+      - "5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -48,7 +62,7 @@ services:
       retries: 5
     restart: always
 
-  # ── Airflow 초기화 (최초 1회) ────────────────────────────
+  # ── Airflow 초기화 (DB, 관리자 계정, 풀) ─────────────────
   airflow-init:
     <<: *airflow-common
     container_name: drug_rag_airflow_init
@@ -56,15 +70,11 @@ services:
     command:
       - -c
       - |
-        pip install boto3 requests beautifulsoup4 lxml pandas loguru tenacity tqdm --quiet
-        airflow db init
-        airflow users create \
-          --username admin \
-          --firstname Admin \
-          --lastname Admin \
-          --role Admin \
-          --email admin@drugrag.com \
-          --password admin
+        airflow db migrate
+        airflow users create --username admin --firstname Admin --lastname Admin \
+          --role Admin --email admin@drugrag.com --password admin || true
+        airflow pools set public_api 2 "data.go.kr API 동시 호출 수 제한"
+        airflow pools set browser 1 "Selenium 크롤러는 한 번에 하나"
     restart: on-failure
 
   # ── Airflow 웹서버 ───────────────────────────────────────
@@ -89,29 +99,13 @@ services:
     <<: *airflow-common
     container_name: drug_rag_airflow_scheduler
     command: scheduler
+    shm_size: 1gb          # Chromium 크롤러용 공유 메모리
     restart: always
     depends_on:
       airflow-init:
         condition: service_completed_successfully
 
-  # ── ETL 작업용 Python 컨테이너 ───────────────────────────
-  etl-worker:
-    build:
-      context: ..
-      dockerfile: docker/Dockerfile
-    container_name: drug_rag_etl_worker
-    environment:
-      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
-      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
-      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION}
-      S3_BUCKET: ${S3_BUCKET}
-      PUBLIC_API_KEY: ${PUBLIC_API_KEY}
-    volumes:
-      - ../scripts:/app/scripts
-      - ../config:/app/config
-    restart: unless-stopped
-
-    # ── Neo4j ───────────────────────────────────────────
+  # ── 로컬 Neo4j (새 데이터 검증용, 서비스는 AuraDB) ───────
   neo4j:
     image: neo4j:5.18-community
     container_name: drug_graph
@@ -119,8 +113,8 @@ services:
       - "7474:7474"   # Neo4j Browser (웹 UI)
       - "7687:7687"   # Bolt 프로토콜 (Python 연결)
     environment:
-      - NEO4J_AUTH=neo4j/neo4j111   # ID/PW 설정
-      - NEO4J_PLUGINS=["apoc"]          # 유틸 플러그인
+      - NEO4J_AUTH=neo4j/neo4j111   # 로컬 전용 계정 (load_graph.py --local 기본값)
+      - NEO4J_PLUGINS=["apoc"]
     volumes:
       - neo4j_data:/data
       - neo4j_logs:/logs

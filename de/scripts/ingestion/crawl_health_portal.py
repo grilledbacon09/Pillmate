@@ -98,7 +98,12 @@ def init_driver() -> webdriver.Chrome:
         "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
     )
-    service = Service(ChromeDriverManager().install())
+    # Airflow(Docker)에서는 이미지에 설치된 Chromium/chromedriver 사용, 로컬 PC에서는 기존처럼 자동 설치
+    import os
+    if os.getenv("CHROME_BIN"):
+        options.binary_location = os.getenv("CHROME_BIN")
+    driver_path = os.getenv("CHROMEDRIVER_PATH")
+    service = Service(driver_path) if driver_path else Service(ChromeDriverManager().install())
     return webdriver.Chrome(service=service, options=options)
 
 

@@ -1,0 +1,15 @@
+# Airflow 컨테이너에서 scripts/ 를 실행하는 데 필요한 패키지
+# 버전은 Airflow constraints 파일이 맞춰 줌 (Dockerfile.airflow 참고)
+boto3
+requests
+beautifulsoup4
+lxml
+pandas
+python-dotenv
+loguru
+tenacity
+tqdm
+selenium
+webdriver-manager
+neo4j
+paramiko
